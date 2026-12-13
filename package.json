@@ -1,0 +1,20 @@
+{
+  "name": "mercanta",
+  "private": true,
+  "packageManager": "pnpm@9.15.9",
+  "scripts": {
+    "build": "turbo run build",
+    "test": "turbo run test",
+    "lint": "turbo run lint",
+    "typecheck": "turbo run typecheck",
+    "db:migrate": "pnpm --filter @mercanta/api db:migrate",
+    "seed": "pnpm --filter @mercanta/api seed",
+    "test:e2e": "pnpm --filter @mercanta/e2e test"
+  },
+  "devDependencies": {
+    "turbo": "^2.5.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.9",
+    "@types/node": "^22.0.0"
+  }
+}

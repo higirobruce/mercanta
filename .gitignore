@@ -1,0 +1,12 @@
+node_modules
+dist
+.next
+.turbo
+*.log
+.env
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+test-results
+playwright-report
+.data
