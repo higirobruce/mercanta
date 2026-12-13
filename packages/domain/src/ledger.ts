@@ -10,9 +10,10 @@ export const ACCOUNTS = {
   SALES_REVENUE: "4000",
   COGS: "5000",
   INVENTORY_ADJUSTMENTS: "5100",
+  CASH_OVER_SHORT: "5200",
 } as const;
 
-export type PostingType = "sale" | "refund" | "adjustment" | "opening";
+export type PostingType = "sale" | "refund" | "adjustment" | "opening" | "till_variance";
 
 export interface JournalLineDraft {
   account: string;
@@ -85,6 +86,16 @@ export function postAdjustment(input: { value: DecimalInput }): JournalDraft {
   return compact("adjustment", v.isNegative()
     ? [line(ACCOUNTS.INVENTORY_ADJUSTMENTS, abs, D0), line(ACCOUNTS.INVENTORY, D0, abs)]
     : [line(ACCOUNTS.INVENTORY, abs, D0), line(ACCOUNTS.INVENTORY_ADJUSTMENTS, D0, abs)]);
+}
+
+/** Till close variance = counted - expected. Over: Dr Cash, Cr Over/short. Short: Dr Over/short, Cr Cash. Zero variance posts nothing (returns null). */
+export function postCashVariance(input: { variance: DecimalInput }): JournalDraft | null {
+  const v = dec(input.variance);
+  if (v.isZero()) return null;
+  const abs = v.abs();
+  return compact("till_variance", v.isPositive()
+    ? [line(ACCOUNTS.CASH, abs, D0), line(ACCOUNTS.CASH_OVER_SHORT, D0, abs)]
+    : [line(ACCOUNTS.CASH_OVER_SHORT, abs, D0), line(ACCOUNTS.CASH, D0, abs)]);
 }
 
 /** Opening stock: Dr Inventory, Cr Opening balance equity. */

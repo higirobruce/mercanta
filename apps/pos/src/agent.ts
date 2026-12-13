@@ -1,6 +1,7 @@
 import type { FiscalDocLines } from "@mercanta/hardware";
 import type { CatalogueDelta, EventBatchResult, SaleCompletedPayload, SaleRefundedPayload, StockSnapshot, TillEvent } from "@mercanta/contracts";
 import { Decimal } from "decimal.js";
+import { afterFailure, isLocked, roleRank, verifyBundle, verifyPin, type BundleCashier, type Role, type SignedBundle } from "@mercanta/auth";
 import { RWF, canSell, dec, idempotencyKey, priceRefund, priceSale, qtyString, settleCash, uuidv7, windowStatus, FISCAL_WINDOW, OPERATIONAL_WINDOW, type CatalogueItem, type WindowConfig } from "@mercanta/domain";
 import { fiscalLines, printReceipt, type PrinterAdapter, type ReceiptData } from "@mercanta/hardware";
 import { LocalStore, type CatalogueRow } from "./store.js";
@@ -9,6 +10,12 @@ export class SaleBlockedError extends Error {
   constructor(public reason: string) { super(`Sale blocked: ${reason}`); }
 }
 export class NotFoundError extends Error {}
+/** Login, session and approval failures. `code` is stable for the UI. */
+export class AuthError extends Error {
+  constructor(public code: "LOGIN_REQUIRED" | "SESSION_REQUIRED" | "NO_CREDENTIALS" | "CREDENTIALS_STALE" | "BAD_PIN" | "LOCKED" | "UNKNOWN_USER" | "INACTIVE" | "APPROVAL_REQUIRED" | "NOT_ALLOWED" | "SESSION_OPEN" | "KEY_MISMATCH", message: string, public extra: Record<string, unknown> = {}) { super(message); }
+}
+export interface LoggedIn { id: string; name: string; role: Role }
+export interface TillSessionState { sessionId: string; cashierId: string; openedAt: string; openingFloat: string; bundleVersion: string }
 /** Stock refusal: from the store server (online) or from the till's conservative offline share (ADR 012). */
 export class StockRefusedError extends Error {
   constructor(public code: "INSUFFICIENT_STOCK" | "OFFLINE_STOCK_LIMIT", public items: Array<{ sku: string; name: string; available: string; requested: string }>) {
@@ -31,9 +38,11 @@ export interface AgentOptions {
   /** When true, normal sales stop when the fiscal window expires (owner decision Q1). The fiscal window follows the provider's last confirmed RRA contact, as reported by the store server. */
   fiscalRequired?: boolean;
   batchSize?: number;
+  /** When true a cashier must be logged in with an open till session to sell or refund (ADR 004). Off by default for library/tests; the till CLI turns it on. */
+  requireLogin?: boolean;
 }
 
-export interface RefundInput { seq: number; lines: Array<{ lineNo: number; quantity: string }> }
+export interface RefundInput { seq: number; lines: Array<{ lineNo: number; quantity: string }>; /** Supervisor or manager approving with their own PIN (required when logins are required). */ approver?: { id: string; pin: string } }
 export interface CartInput { lines: Array<{ barcode?: string; sku?: string; quantity: string }>; tendered: string }
 
 export class TillAgent {
@@ -44,10 +53,124 @@ export class TillAgent {
   private syncing: Promise<unknown> | null = null;
 
   constructor(opts: AgentOptions) {
-    this.o = { storeName: "Demo Supermarket", cashierId: "cashier-1", now: Date.now, fetchFn: fetch, fiscalRequired: true, batchSize: 50, ...opts };
+    this.o = { storeName: "Demo Supermarket", cashierId: "cashier-1", now: Date.now, fetchFn: fetch, fiscalRequired: true, batchSize: 50, requireLogin: false, ...opts };
   }
 
   private get now() { return this.o.now(); }
+  private cur: LoggedIn | null = null;
+
+  // ---------- cashier login, sessions, approvals (ADR 004) ----------
+  private signed(): SignedBundle | null {
+    const raw = this.o.store.getMeta("credential_bundle");
+    return raw ? (JSON.parse(raw) as SignedBundle) : null;
+  }
+  /** Cashiers on the login screen: names and roles only, never hashes. */
+  cashiers() {
+    const b = this.signed();
+    return (b?.bundle.cashiers ?? []).filter((c) => c.active).map((c) => ({ id: c.id, name: c.name, role: c.role }));
+  }
+  /** Verifies the stored bundle (signature against the pinned key, validity period) and the PIN, with persisted lockout. */
+  private checkPin(cashierId: string, pin: string, minRole: Role = "cashier"): BundleCashier & { bundleVersion: string } {
+    const sb = this.signed();
+    const pinned = this.o.store.getMeta("credential_pubkey");
+    if (!sb || !pinned) throw new AuthError("NO_CREDENTIALS", "No credential bundle yet: connect once to enable logins");
+    if (!verifyBundle(sb, pinned)) throw new AuthError("KEY_MISMATCH", "Stored credentials failed signature verification");
+    if (this.now >= Date.parse(sb.bundle.validUntil)) throw new AuthError("CREDENTIALS_STALE", "Credentials are older than the offline window: connect to refresh");
+    const c = sb.bundle.cashiers.find((x) => x.id === cashierId);
+    if (!c) throw new AuthError("UNKNOWN_USER", "Unknown user");
+    if (!c.active) throw new AuthError("INACTIVE", "This user has been deactivated");
+    const lock = this.o.store.getLock(c.id);
+    if (isLocked(lock, this.now)) throw new AuthError("LOCKED", "Too many wrong PINs; try again later", { lockedUntil: new Date(lock.lockedUntilMs!).toISOString() });
+    if (!verifyPin(pin, c.pin)) {
+      const next = afterFailure(lock, this.now);
+      this.o.store.setLock(c.id, next);
+      if (isLocked(next, this.now)) throw new AuthError("LOCKED", "Too many wrong PINs; locked for 15 minutes", { lockedUntil: new Date(next.lockedUntilMs!).toISOString() });
+      throw new AuthError("BAD_PIN", "Wrong PIN", { attemptsLeft: 5 - next.failures });
+    }
+    this.o.store.setLock(c.id, { failures: 0, lockedUntilMs: null });
+    if (roleRank[c.role] < roleRank[minRole]) throw new AuthError("NOT_ALLOWED", `Requires ${minRole}`);
+    return { ...c, bundleVersion: sb.version };
+  }
+  login(cashierId: string, pin: string): LoggedIn {
+    const c = this.checkPin(cashierId, pin);
+    this.cur = { id: c.id, name: c.name, role: c.role };
+    return this.cur;
+  }
+  logout() { this.cur = null; }
+  get loggedIn(): LoggedIn | null { return this.cur; }
+
+  currentSession(): TillSessionState | null {
+    const raw = this.o.store.getMeta("current_session");
+    return raw ? (JSON.parse(raw) as TillSessionState) : null; // "" (closed) is falsy
+  }
+  private requireSession(): { cashierId: string; session: TillSessionState | null } {
+    if (!this.o.requireLogin) return { cashierId: this.o.cashierId, session: this.currentSession() };
+    if (!this.cur) throw new AuthError("LOGIN_REQUIRED", "Log in first");
+    const session = this.currentSession();
+    if (!session) throw new AuthError("SESSION_REQUIRED", "Open a till session first");
+    return { cashierId: this.cur.id, session };
+  }
+
+  openSession(openingFloat: string): TillSessionState {
+    if (!this.cur) throw new AuthError("LOGIN_REQUIRED", "Log in first");
+    if (this.currentSession()) throw new AuthError("SESSION_OPEN", "A till session is already open");
+    const sb = this.signed();
+    const occurredAt = new Date(this.now).toISOString();
+    const sessionId = uuidv7(this.now);
+    const bundleVersion = sb?.version ?? "";
+    const float = new Decimal(openingFloat);
+    if (float.isNegative()) throw new Error("Opening float cannot be negative");
+    this.o.store.commitSale((seq) => ({ eventId: uuidv7(this.now), payload: { sessionId, tillId: this.o.tillId, cashierId: this.cur!.id, openingFloat: float.toFixed(4), bundleVersion }, occurredAt }), occurredAt, "session.opened");
+    const st: TillSessionState = { sessionId, cashierId: this.cur.id, openedAt: occurredAt, openingFloat: float.toFixed(4), bundleVersion };
+    this.o.store.setMeta("current_session", JSON.stringify(st));
+    void this.syncNow();
+    return st;
+  }
+
+  /** Cash the drawer should hold, from this till's own events of the session. The server recomputes it from what it actually received. */
+  expectedCash(): string {
+    const s = this.currentSession();
+    if (!s) throw new AuthError("SESSION_REQUIRED", "No open session");
+    let exp = new Decimal(s.openingFloat);
+    for (const e of this.o.store.listEvents(100000)) {
+      const p = JSON.parse(e.payload) as { sessionId?: string; payments?: Array<{ amount: string }>; total?: string; direction?: string; amount?: string };
+      if (p.sessionId !== s.sessionId) continue;
+      if (e.eventType === "sale.completed") exp = exp.plus(p.payments![0]!.amount);
+      else if (e.eventType === "sale.refunded") exp = exp.minus(p.total!);
+      else if (e.eventType === "session.cash_moved") exp = p.direction === "in" ? exp.plus(p.amount!) : exp.minus(p.amount!);
+    }
+    return exp.toFixed(4);
+  }
+
+  cashMove(direction: "in" | "out", amount: string, reason: string, approver?: { id: string; pin: string }) {
+    const { session } = this.requireSession();
+    if (!session) throw new AuthError("SESSION_REQUIRED", "Open a till session first");
+    const a = new Decimal(amount);
+    if (!a.gt(0)) throw new Error("Amount must be positive");
+    let approvedBy: string | undefined;
+    if (direction === "out" && this.o.requireLogin) {
+      if (!approver) throw new AuthError("APPROVAL_REQUIRED", "A supervisor or manager PIN is required for cash out");
+      approvedBy = this.checkPin(approver.id, approver.pin, "supervisor").id;
+    }
+    const occurredAt = new Date(this.now).toISOString();
+    this.o.store.commitSale(() => ({ eventId: uuidv7(this.now), payload: { movementId: uuidv7(this.now), sessionId: session.sessionId, tillId: this.o.tillId, cashierId: this.cur?.id ?? this.o.cashierId, direction, amount: a.toFixed(4), reason, ...(approvedBy ? { approvedBy } : {}) }, occurredAt }), occurredAt, "session.cash_moved");
+    void this.syncNow();
+    return { expected: this.expectedCash() };
+  }
+
+  closeSession(counted: string) {
+    const { session } = this.requireSession();
+    if (!session) throw new AuthError("SESSION_REQUIRED", "No open session");
+    const c = new Decimal(counted);
+    if (c.isNegative()) throw new Error("Counted cash cannot be negative");
+    const expected = this.expectedCash();
+    const occurredAt = new Date(this.now).toISOString();
+    this.o.store.commitSale(() => ({ eventId: uuidv7(this.now), payload: { sessionId: session.sessionId, tillId: this.o.tillId, cashierId: this.cur?.id ?? this.o.cashierId, counted: c.toFixed(4), expectedClaimed: expected }, occurredAt }), occurredAt, "session.closed");
+    this.o.store.setMeta("current_session", "");
+    this.cur = null;
+    void this.syncNow();
+    return { expected, counted: c.toFixed(4), variance: c.minus(expected).toFixed(4) };
+  }
 
   private async http<T>(path: string, init?: RequestInit): Promise<T> {
     if (!this.networkUp) throw new Error("network unreachable (simulated)");
@@ -83,6 +206,10 @@ export class TillAgent {
       operationalWindow: op,
       fiscalWindow: fi,
       canSell: canSell(this.now, lastMs, fiscalMs, { operational: this.o.operationalWindow, fiscal: this.o.fiscalWindow, fiscalRequired: this.o.fiscalRequired }),
+      login: this.cur,
+      session: this.currentSession(),
+      requireLogin: this.o.requireLogin,
+      credentialsValidUntil: this.signed()?.bundle.validUntil ?? null,
       catalogueSize: (s.db.prepare("SELECT COUNT(*) AS n FROM catalogue_item").get() as { n: number }).n,
     };
   }
@@ -102,6 +229,7 @@ export class TillAgent {
       const item: CatalogueItem = { productId: row.productId, sku: row.sku, name: row.name, unit: row.unit, taxCode: row.taxCode, taxRate: row.taxRate, unitPrice: row.unitPrice };
       return { item, quantity: dec(l.quantity) };
     });
+    const { cashierId, session } = this.requireSession();
     const priced = priceSale(cart, RWF);
     const pay = settleCash(priced.total, input.tendered, RWF);
     const occurredAt = new Date(this.now).toISOString();
@@ -110,7 +238,7 @@ export class TillAgent {
     let payload!: SaleCompletedPayload;
     const seq = this.o.store.commitSale((seq) => {
       payload = {
-        saleId, tillId: this.o.tillId, cashierId: this.o.cashierId, receiptNo: `${this.o.tillId.slice(-2).toUpperCase()}-${String(seq).padStart(6, "0")}`, currency: priced.currency,
+        saleId, tillId: this.o.tillId, cashierId, ...(session ? { sessionId: session.sessionId, bundleVersion: session.bundleVersion } : {}), receiptNo: `${this.o.tillId.slice(-2).toUpperCase()}-${String(seq).padStart(6, "0")}`, currency: priced.currency,
         lines: priced.lines, taxSummary: priced.taxSummary, subtotal: priced.subtotal, taxTotal: priced.taxTotal, total: priced.total, payments: [pay],
       };
       return { eventId: uuidv7(this.now), payload, occurredAt };
@@ -179,6 +307,12 @@ export class TillAgent {
     if (block.blocked) throw new SaleBlockedError(block.reason);
     const orig = this.o.store.getEvent(input.seq);
     if (!orig || orig.eventType !== "sale.completed") throw new NotFoundError(`No sale with seq ${input.seq} on this till`);
+    const { cashierId, session } = this.requireSession();
+    let approvedBy: string | undefined;
+    if (this.o.requireLogin) {
+      if (!input.approver) throw new AuthError("APPROVAL_REQUIRED", "A supervisor or manager PIN is required for a refund");
+      approvedBy = this.checkPin(input.approver.id, input.approver.pin, "supervisor").id;
+    }
     const sale = JSON.parse(orig.payload) as SaleCompletedPayload;
     const done = new Map<number, { quantity: Decimal; amount: Decimal }>();
     for (const e of this.o.store.eventsOfType("sale.refunded")) {
@@ -194,7 +328,7 @@ export class TillAgent {
     let payload!: SaleRefundedPayload;
     const seq = this.o.store.commitSale((seq) => {
       payload = {
-        refundId: uuidv7(this.now), originalSaleId: sale.saleId, originalReceiptNo: sale.receiptNo, tillId: this.o.tillId, cashierId: this.o.cashierId,
+        refundId: uuidv7(this.now), originalSaleId: sale.saleId, originalReceiptNo: sale.receiptNo, tillId: this.o.tillId, cashierId, ...(session ? { sessionId: session.sessionId, bundleVersion: session.bundleVersion } : {}), ...(approvedBy ? { approvedBy } : {}),
         receiptNo: `${this.o.tillId.slice(-2).toUpperCase()}-${String(seq).padStart(6, "0")}`, currency: priced.currency,
         lines: priced.lines, taxSummary: priced.taxSummary, subtotal: priced.subtotal, taxTotal: priced.taxTotal, total: priced.total, payments: [{ method: "cash", amount: priced.total }],
       };
@@ -252,7 +386,7 @@ export class TillAgent {
   }
 
   recentSales() {
-    return this.o.store.listEvents(20).map((e) => {
+    return this.o.store.listEvents(200).filter((e) => e.eventType === "sale.completed" || e.eventType === "sale.refunded").slice(0, 20).map((e) => {
       const p = JSON.parse(e.payload) as SaleCompletedPayload | SaleRefundedPayload;
       return { seq: e.seq, kind: e.eventType === "sale.refunded" ? "refund" : "sale", receiptNo: p.receiptNo, total: p.total, occurredAt: e.occurredAt, lines: p.lines.length, fiscal: this.o.store.fiscalDoc(e.seq) ? "acknowledged" : "pending", fiscalReceiptNo: (this.o.store.fiscalDoc(e.seq) as { fiscalReceiptNo?: number } | null)?.fiscalReceiptNo ?? null };
     });
@@ -332,6 +466,12 @@ export class TillAgent {
         const t = Date.parse(fis.provider.lastRraContactAt);
         if (t > Number(s.getMeta("fiscal_confirmed_at") ?? 0)) s.setMeta("fiscal_confirmed_at", String(t));
       }
+      // Credential bundle for offline logins. The signing key is pinned on first contact (TOFU); a different key later is refused.
+      const cb = await this.http<SignedBundle>("/credentials");
+      const pinned = s.getMeta("credential_pubkey");
+      if (!pinned) s.setMeta("credential_pubkey", cb.publicKey);
+      if (verifyBundle(cb, s.getMeta("credential_pubkey")!)) s.setMeta("credential_bundle", JSON.stringify(cb));
+      else throw new Error("credential bundle failed verification against the pinned key");
       s.setMeta("last_sync_at", String(this.now)); // a full round trip succeeded: refresh the operational window
       this.lastError = null;
     } catch (e) {

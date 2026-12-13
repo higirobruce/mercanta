@@ -4,6 +4,7 @@ import { costOf, dec as d, postAdjustment, uuidv7 } from "@mercanta/domain";
 import { postJournal } from "../finance/posting.js";
 import { AdminGuard } from "../auth.js";
 import { MockVsdc, type FiscalProvider } from "@mercanta/fiscal";
+import { CredentialsService } from "../credentials/credentials.service.js";
 import { FISCAL_PROVIDER, FiscalService } from "../fiscal/fiscal.service.js";
 import { PrismaService } from "../prisma.service.js";
 
@@ -15,7 +16,31 @@ const dec4 = (v: { toFixed(n: number): string }) => v.toFixed(4);
 @Controller("admin")
 @UseGuards(AdminGuard)
 export class AdminController {
-  constructor(@Inject(PrismaService) private readonly prisma: PrismaService, @Inject(FiscalService) private readonly fiscal: FiscalService, @Inject(FISCAL_PROVIDER) private readonly provider: FiscalProvider) {}
+  constructor(@Inject(PrismaService) private readonly prisma: PrismaService, @Inject(FiscalService) private readonly fiscal: FiscalService, @Inject(FISCAL_PROVIDER) private readonly provider: FiscalProvider, @Inject(CredentialsService) private readonly creds: CredentialsService) {}
+
+  @Get("cashiers")
+  async cashiers() {
+    const t = await this.prisma.till.findFirstOrThrow();
+    return this.creds.list(t.companyId);
+  }
+
+  @Post("cashiers")
+  async createCashier(@Body() b: { name: string; role: "cashier" | "supervisor" | "manager"; pin: string }) {
+    const t = await this.prisma.till.findFirstOrThrow();
+    try { return await this.creds.create({ tenantId: t.tenantId, companyId: t.companyId, branchId: t.branchId }, b); } catch (e) { throw new BadRequestException({ code: "INVALID_CASHIER", detail: String((e as Error).message) }); }
+  }
+
+  @Post("cashiers/:id/pin")
+  setPin(@Param("id") id: string, @Body() b: { pin: string }) { return this.creds.setPin(id, b.pin).catch((e: Error) => { throw new BadRequestException({ code: "INVALID_PIN", detail: e.message }); }); }
+
+  @Post("cashiers/:id/revoke")
+  revokeCashier(@Param("id") id: string) { return this.creds.revoke(id); }
+
+  @Get("sessions")
+  async sessions(@Query("limit") limit = "50") {
+    const rows = await this.prisma.tillSession.findMany({ orderBy: { openedAt: "desc" }, take: Math.min(200, Number(limit) || 50), include: { close: true } });
+    return rows.map((s) => ({ id: s.id, tillId: s.tillId, cashierId: s.cashierId, openedAt: s.openedAt, openingFloat: dec4(s.openingFloat), closedAt: s.close?.closedAt ?? null, counted: s.close ? dec4(s.close.counted) : null, expected: s.close ? dec4(s.close.expected) : null, variance: s.close ? dec4(s.close.variance) : null }));
+  }
 
   @Get("fiscal")
   async fiscalStatus() {

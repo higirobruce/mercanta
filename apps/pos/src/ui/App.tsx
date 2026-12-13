@@ -13,7 +13,7 @@ const api = async (path: string, init?: RequestInit) => {
 interface Item { productId: string; sku: string; name: string; unit: string; taxCode: string; taxRate: string; unitPrice: string }
 interface CartLine { item: Item; code: string; qty: string }
 interface WinStatus { state: "ok" | "warn" | "critical" | "expired"; remainingMs: number }
-interface State { online: boolean; lastError: string | null; pending: number; operationalWindow: WinStatus; fiscalWindow: WinStatus; canSell: { blocked: boolean; reason?: string }; catalogueSize: number }
+interface State { online: boolean; lastError: string | null; pending: number; operationalWindow: WinStatus; fiscalWindow: WinStatus; canSell: { blocked: boolean; reason?: string }; catalogueSize: number; requireLogin: boolean; login: { id: string; name: string; role: string } | null; session: { sessionId: string; openingFloat: string } | null }
 interface Recent { seq: number; kind: "sale" | "refund"; receiptNo: string; total: string; occurredAt: string; lines: number; fiscal?: "pending" | "acknowledged"; fiscalReceiptNo?: number | null }
 interface Refundable { seq: number; receiptNo: string; lines: Array<{ lineNo: number; name: string; unit: string; sold: string; remaining: string; unitPrice: string }> }
 
@@ -34,10 +34,32 @@ export function App() {
   const [refundQty, setRefundQty] = useState<Record<number, string>>({});
   const [refundDone, setRefundDone] = useState<string | null>(null);
 
+  const [users, setUsers] = useState<Array<{ id: string; name: string; role: string }>>([]);
+  const [user, setUser] = useState("");
+  const [pin, setPin] = useState("");
+  const [openingFloat, setOpeningFloat] = useState("");
+  const [counted, setCounted] = useState("");
+  const [closing, setClosing] = useState(false);
+  const [closeResult, setCloseResult] = useState<string | null>(null);
+  const [approver, setApprover] = useState("");
+  const [approverPin, setApproverPin] = useState("");
+  const [authErr, setAuthErr] = useState<string | null>(null);
+
   const refresh = useCallback(async () => {
     try { setState(await api("/api/state")); setRecent(await api("/api/sales")); } catch { setState(null); }
   }, []);
   useEffect(() => { void refresh(); const i = setInterval(refresh, 1500); return () => clearInterval(i); }, [refresh]);
+  useEffect(() => { if (state?.requireLogin) void api("/api/cashiers").then((u) => { setUsers(u); setUser((cur) => cur || u[0]?.id || ""); }).catch(() => undefined); }, [state?.requireLogin]);
+  const authText = (e: any) => `${t(lang, e.code ?? "")}${e.attemptsLeft !== undefined ? ` (${e.attemptsLeft})` : ""}` || e.message;
+  async function doLogin() { try { await api("/api/login", { method: "POST", body: JSON.stringify({ cashierId: user, pin }) }); setPin(""); setAuthErr(null); setCloseResult(null); void refresh(); } catch (e: any) { setPin(""); setAuthErr(e.code ? authText(e) : e.message); } }
+  async function doOpen() { try { await api("/api/session/open", { method: "POST", body: JSON.stringify({ openingFloat: openingFloat || "0" }) }); setOpeningFloat(""); setAuthErr(null); void refresh(); } catch (e: any) { setAuthErr(e.message); } }
+  async function doClose() {
+    try {
+      const r = await api("/api/session/close", { method: "POST", body: JSON.stringify({ counted }) });
+      setCloseResult(`${t(lang, "expectedCash")}: ${money(r.expected)} · ${t(lang, "counted")}: ${money(r.counted)} · ${t(lang, "variance")}: ${r.variance}`);
+      setClosing(false); setCounted(""); setCart([]); void refresh();
+    } catch (e: any) { setMsg({ kind: "err", text: e.message }); }
+  }
   useEffect(() => { input.current?.focus(); }, [cart.length, done]);
 
   const total = cart.reduce((a, l) => a.plus(new Decimal(l.item.unitPrice).mul(l.qty)), new Decimal(0));
@@ -80,13 +102,15 @@ export function App() {
     const lines = Object.entries(refundQty).filter(([, q]) => q && new Decimal(q).gt(0)).map(([lineNo, quantity]) => ({ lineNo: Number(lineNo), quantity }));
     if (lines.length === 0) return;
     try {
-      const r = await api("/api/refund", { method: "POST", body: JSON.stringify({ seq: refundSale.seq, lines }) });
+      const r = await api("/api/refund", { method: "POST", body: JSON.stringify({ seq: refundSale.seq, lines, ...(state?.requireLogin ? { approver: { id: approver, pin: approverPin } } : {}) }) });
+      setApproverPin("");
       setRefundDone(`${t(lang, "refundDone")}: ${r.receiptNo} · ${t(lang, "refundTotal")} ${money(r.total)} RWF`);
       setRefundSale(await api(`/api/refundable/${refundSale.seq}`));
       setRefundQty({});
       void refresh();
     } catch (e: any) {
-      setMsg({ kind: "err", text: e.reason ? t(lang, e.reason) : e.message });
+      setApproverPin("");
+      setMsg({ kind: "err", text: e.reason ? t(lang, e.reason) : e.code === "BAD_PIN" || e.code === "LOCKED" ? authText(e) : e.message });
     }
   }
 
@@ -104,6 +128,9 @@ export function App() {
         {win("fi", state?.fiscalWindow)}
         <span className="spacer" />
         <button onClick={() => void api("/api/sync", { method: "POST" }).then(refresh)} data-testid="sync-now">{t(lang, "syncNow")}</button>
+        {state?.login && <span className="pill" data-testid="who">{state.login.name}</span>}
+        {state?.login && state.session && <button onClick={() => setClosing(true)} data-testid="close-session">{t(lang, "closeSessionBtn")}</button>}
+        {state?.login && <button onClick={() => void api("/api/logout", { method: "POST" }).then(refresh)} data-testid="logout">{t(lang, "logoutBtn")}</button>}
         <select value={lang} onChange={(e) => setLang(e.target.value as Lang)} aria-label="language">
           <option value="en">EN</option><option value="rw">RW</option><option value="fr">FR</option>
         </select>
@@ -112,6 +139,34 @@ export function App() {
       {blocked && state && <div className="banner err" role="alert" data-testid="blocked">{t(lang, "blocked")}: {t(lang, state.canSell.reason ?? "")}</div>}
       {msg && <div className={`banner ${msg.kind}`} role="status" data-testid="msg">{msg.text}</div>}
 
+      {closeResult && !state?.login && <div className="banner ok" data-testid="close-result">{closeResult}</div>}
+      {state?.requireLogin && !state.login && (
+        <section className="gate" data-testid="login-gate">
+          <h3>{t(lang, "loginTitle")}</h3>
+          <select value={user} onChange={(e) => setUser(e.target.value)} data-testid="login-user" aria-label={t(lang, "user")}>{users.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>
+          <input type="password" inputMode="numeric" value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, ""))} onKeyDown={(e) => e.key === "Enter" && void doLogin()} placeholder={t(lang, "pin")} data-testid="login-pin" />
+          <button className="primary" onClick={() => void doLogin()} data-testid="login-submit">{t(lang, "loginBtn")}</button>
+          {authErr && <p className="banner err" role="alert" data-testid="login-error">{authErr}</p>}
+        </section>
+      )}
+      {state?.requireLogin && state.login && !state.session && (
+        <section className="gate" data-testid="open-gate">
+          <h3>{t(lang, "openSessionTitle")}</h3>
+          <input value={openingFloat} inputMode="numeric" onChange={(e) => setOpeningFloat(e.target.value.replace(/\D/g, ""))} placeholder={t(lang, "openingFloat")} data-testid="float" />
+          <button className="primary" onClick={() => void doOpen()} data-testid="open-session">{t(lang, "openSessionBtn")}</button>
+          {authErr && <p className="banner err" role="alert">{authErr}</p>}
+        </section>
+      )}
+      {closing && (
+        <section className="gate" data-testid="close-gate">
+          <h3>{t(lang, "closeSessionBtn")}</h3>
+          <input value={counted} inputMode="numeric" onChange={(e) => setCounted(e.target.value.replace(/\D/g, ""))} placeholder={t(lang, "counted")} data-testid="counted" />
+          <button className="primary" onClick={() => void doClose()} data-testid="do-close">{t(lang, "closeSessionBtn")}</button>
+          <button onClick={() => setClosing(false)}>{t(lang, "close")}</button>
+        </section>
+      )}
+
+      {(!state?.requireLogin || (state.login && state.session)) && <>
       <main>
         <section className="cart">
           <form onSubmit={(e) => { e.preventDefault(); void addCode(code); }}>
@@ -173,6 +228,15 @@ export function App() {
               ))}
             </tbody>
           </table>
+          {state?.requireLogin && (
+            <p>
+              <select value={approver} onChange={(e) => setApprover(e.target.value)} data-testid="approver" aria-label={t(lang, "approver")}>
+                <option value="">{t(lang, "approver")}</option>
+                {users.filter((u) => u.role !== "cashier").map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+              </select>
+              <input type="password" inputMode="numeric" value={approverPin} onChange={(e) => setApproverPin(e.target.value.replace(/\D/g, ""))} placeholder={t(lang, "approverPin")} data-testid="approver-pin" />
+            </p>
+          )}
           <button className="primary" onClick={() => void doRefund()} data-testid="do-refund">{t(lang, "doRefund")}</button>
           {refundDone && <p data-testid="refund-done">{refundDone}</p>}
         </section>
@@ -186,6 +250,7 @@ export function App() {
           ))}
         </ul>
       </section>
+      </>}
     </div>
   );
 }

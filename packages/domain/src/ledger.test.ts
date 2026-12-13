@@ -67,3 +67,15 @@ describe("priceRefund", () => {
     expect(() => priceRefund(sale.lines, new Map(), [{ lineNo: 1, quantity: "0" }], RWF)).toThrow();
   });
 });
+
+describe("till variance posting", () => {
+  it("posts nothing for zero, Dr Cash/Cr Over-short when over, the reverse when short; always balanced", async () => {
+    const { postCashVariance } = await import("./ledger.js");
+    expect(postCashVariance({ variance: "0" })).toBeNull();
+    const over = postCashVariance({ variance: "250" })!;
+    expect(over.lines.map((l) => [l.account, dec(l.debit).gt(0) ? "D" : "C"])).toEqual([["1010", "D"], ["5200", "C"]]);
+    const short = postCashVariance({ variance: "-100" })!;
+    expect(short.lines.map((l) => [l.account, dec(l.debit).gt(0) ? "D" : "C"])).toEqual([["5200", "D"], ["1010", "C"]]);
+    assertBalanced(short);
+  });
+});

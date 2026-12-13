@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, Inject, Injectable } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { EventBatchSchema, ReservationRequestSchema, type CatalogueDelta, type EventBatchResult, type EventResult, type ReservationConflict, type StockSnapshot, type TillEvent } from "@mercanta/contracts";
-import { costOf, postRefund, postSale, uuidv7 } from "@mercanta/domain";
+import { costOf, postCashVariance, postRefund, postSale, uuidv7 } from "@mercanta/domain";
 import { postJournal } from "../finance/posting.js";
 import { PrismaService } from "../prisma.service.js";
 
@@ -76,7 +76,15 @@ export class SyncService {
     }
     try {
       const flags = await this.prisma.$transaction(
-        (tx) => (ev.eventType === "sale.completed" ? this.acceptSale(tx, till, ev) : this.acceptRefund(tx, till, ev)),
+        (tx) => {
+          switch (ev.eventType) {
+            case "sale.completed": return this.acceptSale(tx, till, ev);
+            case "sale.refunded": return this.acceptRefund(tx, till, ev);
+            case "session.opened": return this.acceptSessionOpened(tx, till, ev);
+            case "session.cash_moved": return this.acceptCashMoved(tx, till, ev);
+            case "session.closed": return this.acceptSessionClosed(tx, till, ev);
+          }
+        },
         { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 15000 },
       );
       return { idempotencyKey: ev.idempotencyKey, outcome: "accepted", ...(flags.length ? { flags } : {}) };
@@ -101,6 +109,7 @@ export class SyncService {
       data: {
         id: p.saleId, tenantId: till.tenantId, companyId: till.companyId, branchId: till.branchId, locationId: till.locationId,
         tillId: till.id, terminalSeq: BigInt(ev.seq), idempotencyKey: ev.idempotencyKey, receiptNo: p.receiptNo, cashierId: p.cashierId,
+        sessionId: p.sessionId ?? null, bundleVersion: p.bundleVersion ?? null,
         occurredAt: new Date(ev.occurredAt), currency: p.currency,
         subtotal: p.subtotal, taxTotal: p.taxTotal, total: p.total, flags: [],
         lines: { create: p.lines.map((l) => ({ id: uuidv7(), lineNo: l.lineNo, productId: l.productId, sku: l.sku, name: l.name, unit: l.unit, quantity: l.quantity, unitPrice: l.unitPrice, taxCode: l.taxCode, taxRate: l.taxRate, lineTotal: l.lineTotal })) },
@@ -133,7 +142,51 @@ export class SyncService {
     if (oversold.length) {
       await tx.syncConflict.create({ data: { id: uuidv7(), tillId: till.id, kind: "OVERSOLD", details: { saleId: p.saleId, productIds: oversold } } });
     }
-    return oversold.length ? ["OVERSOLD"] : [];
+    const flags = oversold.length ? ["OVERSOLD"] : [];
+    if (await this.revokedBefore(tx, till, p.cashierId, new Date(ev.occurredAt), { saleId: p.saleId })) flags.push("REVOKED_CREDENTIAL");
+    return flags;
+  }
+
+  /** ADR 004: a sale by a cashier whose credential was revoked before the sale is not rejected (the goods left) but is flagged for review. */
+  private async revokedBefore(tx: Prisma.TransactionClient, till: TillRow, cashierId: string, at: Date, ref: Prisma.InputJsonObject): Promise<boolean> {
+    if (!/^[0-9a-f-]{36}$/i.test(cashierId)) return false;
+    const c = await tx.cashier.findFirst({ where: { id: cashierId, companyId: till.companyId } });
+    if (!c?.revokedAt || c.revokedAt >= at) return false;
+    await tx.syncConflict.create({ data: { id: uuidv7(), tillId: till.id, kind: "REVOKED_CREDENTIAL", details: { ...ref, cashierId, revokedAt: c.revokedAt.toISOString() } } });
+    return true;
+  }
+
+  private async acceptSessionOpened(tx: Prisma.TransactionClient, till: TillRow, ev: Extract<TillEvent, { eventType: "session.opened" }>): Promise<string[]> {
+    const p = ev.payload;
+    await tx.tillSession.create({ data: { id: p.sessionId, tenantId: till.tenantId, companyId: till.companyId, branchId: till.branchId, locationId: till.locationId, tillId: till.id, cashierId: p.cashierId, openedAt: new Date(ev.occurredAt), openingFloat: p.openingFloat, bundleVersion: p.bundleVersion ?? null, idempotencyKey: ev.idempotencyKey } });
+    return [];
+  }
+
+  private async acceptCashMoved(tx: Prisma.TransactionClient, till: TillRow, ev: Extract<TillEvent, { eventType: "session.cash_moved" }>): Promise<string[]> {
+    const p = ev.payload;
+    const sess = await tx.tillSession.findUnique({ where: { id: p.sessionId } });
+    if (!sess || sess.tillId !== till.id) throw new BusinessReject("SESSION_NOT_FOUND", `Session ${p.sessionId} is unknown for this till`);
+    await tx.tillCashMovement.create({ data: { id: p.movementId, sessionId: p.sessionId, tillId: till.id, cashierId: p.cashierId, direction: p.direction, amount: p.amount, reason: p.reason, approvedBy: p.approvedBy ?? null, occurredAt: new Date(ev.occurredAt), idempotencyKey: ev.idempotencyKey } });
+    return [];
+  }
+
+  /** Expected cash is recomputed here from what was actually synced; the ledger uses the server's figure, not the till's claim. */
+  private async acceptSessionClosed(tx: Prisma.TransactionClient, till: TillRow, ev: Extract<TillEvent, { eventType: "session.closed" }>): Promise<string[]> {
+    const p = ev.payload;
+    const sess = await tx.tillSession.findUnique({ where: { id: p.sessionId } });
+    if (!sess || sess.tillId !== till.id) throw new BusinessReject("SESSION_NOT_FOUND", `Session ${p.sessionId} is unknown for this till`);
+    const sales = await tx.sale.findMany({ where: { sessionId: p.sessionId }, include: { payments: true } });
+    const refunds = await tx.saleRefund.findMany({ where: { sessionId: p.sessionId } });
+    const moves = await tx.tillCashMovement.findMany({ where: { sessionId: p.sessionId } });
+    let expected = new Prisma.Decimal(sess.openingFloat);
+    for (const s of sales) for (const pay of s.payments) if (pay.method === "cash") expected = expected.plus(pay.amount);
+    for (const r of refunds) expected = expected.minus(r.total);
+    for (const m of moves) expected = m.direction === "in" ? expected.plus(m.amount) : expected.minus(m.amount);
+    const variance = new Prisma.Decimal(p.counted).minus(expected);
+    await tx.tillSessionClose.create({ data: { sessionId: p.sessionId, closedAt: new Date(ev.occurredAt), cashierId: p.cashierId, counted: p.counted, expectedClaimed: p.expectedClaimed, expected, variance, idempotencyKey: ev.idempotencyKey } });
+    const draft = postCashVariance({ variance: variance.toFixed(4) });
+    if (draft) await postJournal(tx, till, draft, { type: "till_session", id: p.sessionId }, new Date(ev.occurredAt));
+    return new Prisma.Decimal(p.expectedClaimed).eq(expected) ? [] : ["EXPECTED_MISMATCH"];
   }
 
   private async acceptRefund(tx: Prisma.TransactionClient, till: TillRow, ev: Extract<TillEvent, { eventType: "sale.refunded" }>): Promise<string[]> {
@@ -146,6 +199,7 @@ export class SyncService {
       data: {
         id: p.refundId, tenantId: till.tenantId, companyId: till.companyId, branchId: till.branchId, locationId: till.locationId, tillId: till.id,
         terminalSeq: BigInt(ev.seq), idempotencyKey: ev.idempotencyKey, originalSaleId: original.id, receiptNo: p.receiptNo, cashierId: p.cashierId,
+        sessionId: p.sessionId ?? null, bundleVersion: p.bundleVersion ?? null, approvedBy: p.approvedBy ?? null,
         occurredAt: new Date(ev.occurredAt), currency: p.currency, subtotal: p.subtotal, taxTotal: p.taxTotal, total: p.total,
       },
     });
@@ -169,7 +223,7 @@ export class SyncService {
     }
     await postJournal(tx, till, postRefund({ total: p.total, taxTotal: p.taxTotal, cost: costOf(costLines) }), { type: "refund", id: p.refundId }, new Date(ev.occurredAt));
     await tx.outboxEvent.create({ data: { id: uuidv7(), aggregate: "refund", eventType: "refund.accepted", payload: { refundId: p.refundId } } });
-    return [];
+    return (await this.revokedBefore(tx, till, p.cashierId, new Date(ev.occurredAt), { refundId: p.refundId })) ? ["REVOKED_CREDENTIAL"] : [];
   }
 
   /** Reserve stock at the store authority before a sale (ADR 012). All-or-nothing; idempotent per saleId. */

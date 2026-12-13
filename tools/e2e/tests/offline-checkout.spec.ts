@@ -21,10 +21,10 @@ const admin = { "x-api-key": "dev-admin-key" };
 const adminGet = async (p: string) => (await fetch(`${API}${p}`, { headers: admin })).json();
 
 let agent: ChildProcess | null = null;
-async function startAgent(dataDir: string, apiBase = API, till = { id: TILL, token: "dev-till-token-1" }) {
+async function startAgent(dataDir: string, apiBase = API, till = { id: TILL, token: "dev-till-token-1" }, requireLogin = false) {
   agent = spawn("pnpm", ["--filter", "@mercanta/pos", "exec", "tsx", "src/server.ts"], {
     cwd: ROOT,
-    env: { ...process.env, DATA_DIR: dataDir, PORT: "4101", API_BASE: apiBase, TILL_ID: till.id, TILL_TOKEN: till.token, SYNC_INTERVAL_MS: "500", UI_DIR: join(ROOT, "apps/pos/dist-ui") },
+    env: { ...process.env, DATA_DIR: dataDir, PORT: "4101", API_BASE: apiBase, REQUIRE_LOGIN: requireLogin ? "1" : "0", TILL_ID: till.id, TILL_TOKEN: till.token, SYNC_INTERVAL_MS: "500", UI_DIR: join(ROOT, "apps/pos/dist-ui") },
     stdio: "ignore",
     detached: true,
   });
@@ -152,9 +152,21 @@ test("offline cash sale survives network loss and terminal restart, syncs once, 
 
 test("the last unit is sold once; the second attempt is refused with a clear message and nothing is committed", async ({ page }) => {
   const dataDir = mkdtempSync(join(tmpdir(), "till-e2e-"));
-  await startAgent(dataDir, API, { id: "01900000-0000-7000-8000-0000000000a2", token: "dev-till-token-2" }); // till 2: its own idempotency keys
+  await startAgent(dataDir, API, { id: "01900000-0000-7000-8000-0000000000a2", token: "dev-till-token-2" }, true); // till 2: its own idempotency keys; cashier login required
   await page.goto(`${AGENT}/`);
   await expect(page.getByTestId("net")).toHaveText("Online", { timeout: 15_000 });
+  // Cashier login (ADR 004): wrong PIN refused, right PIN accepted, then a till session with a float is opened.
+  await expect(page.getByTestId("login-gate")).toBeVisible();
+  await expect(page.getByTestId("scan")).toHaveCount(0); // no selling before login
+  await page.getByTestId("login-user").selectOption({ label: "Alice (cashier)" });
+  await page.getByTestId("login-pin").fill("9999");
+  await page.getByTestId("login-submit").click();
+  await expect(page.getByTestId("login-error")).toContainText("Wrong PIN");
+  await page.getByTestId("login-pin").fill("1111");
+  await page.getByTestId("login-submit").click();
+  await page.getByTestId("float").fill("5000");
+  await page.getByTestId("open-session").click();
+  await expect(page.getByTestId("who")).toContainText("Alice");
   const LAST = ean13("299" + String(0x101 + 17).padStart(9, "0")); // 18th demo product: LAST-ONE
   for (const attempt of [1, 2]) {
     await page.getByTestId("scan").fill(LAST);
@@ -169,5 +181,14 @@ test("the last unit is sold once; the second attempt is refused with a clear mes
       await expect(page.getByTestId("msg")).toContainText("available 0");
     }
   }
+  // Close the shift: expected 5000 float + 1000 sale = 6000; the cashier counted 5900, so the variance is -100 and reaches the ledger.
+  await page.getByTestId("close-session").click();
+  await page.getByTestId("counted").fill("5900");
+  await page.getByTestId("do-close").click();
+  await expect(page.getByTestId("close-result")).toContainText("-100");
+  await expect.poll(async () => (await adminGet("/admin/sessions"))[0]?.variance, { timeout: 15_000 }).toBe("-100.0000");
+  const tb = await adminGet("/admin/trial-balance");
+  expect(tb.balanced).toBe(true);
+  expect(tb.rows.find((r: { code: string }) => r.code === "5200").balance).toBe("100.0000");
   await expect.poll(async () => (await adminGet("/admin/sales")).length, { timeout: 15_000 }).toBe(3); // rice + soda from the first test, plus this one
 });

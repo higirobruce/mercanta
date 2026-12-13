@@ -34,6 +34,9 @@ export const SaleCompletedPayloadSchema = z.object({
   taxTotal: decimalStr,
   total: decimalStr,
   payments: z.array(CashPaymentSchema).min(1),
+  /** Till session (shift) the sale belongs to, and the credential bundle version the cashier logged in with (ADR 004). */
+  sessionId: z.string().uuid().optional(),
+  bundleVersion: z.string().optional(),
 });
 
 const eventBase = {
@@ -59,10 +62,21 @@ export const SaleRefundedPayloadSchema = z.object({
   taxTotal: decimalStr,
   total: decimalStr,
   payments: z.array(z.object({ method: z.literal("cash"), amount: decimalStr })).min(1),
+  sessionId: z.string().uuid().optional(),
+  bundleVersion: z.string().optional(),
+  /** Supervisor or manager who approved the refund with their PIN. */
+  approvedBy: z.string().optional(),
 });
 export const RefundEventSchema = z.object({ eventType: z.literal("sale.refunded"), ...eventBase, payload: SaleRefundedPayloadSchema });
 
-export const TillEventSchema = z.discriminatedUnion("eventType", [SaleEventSchema, RefundEventSchema]);
+export const SessionOpenedPayloadSchema = z.object({ sessionId: z.string().uuid(), tillId: z.string().uuid(), cashierId: z.string().min(1), openingFloat: decimalStr, bundleVersion: z.string().optional() });
+export const SessionCashMovedPayloadSchema = z.object({ movementId: z.string().uuid(), sessionId: z.string().uuid(), tillId: z.string().uuid(), cashierId: z.string().min(1), direction: z.enum(["in", "out"]), amount: decimalStr, reason: z.string().min(1).max(200), approvedBy: z.string().optional() });
+export const SessionClosedPayloadSchema = z.object({ sessionId: z.string().uuid(), tillId: z.string().uuid(), cashierId: z.string().min(1), counted: decimalStr, /** What the till computed; the server recomputes and the ledger uses the server's figure. */ expectedClaimed: decimalStr });
+export const SessionOpenedEventSchema = z.object({ eventType: z.literal("session.opened"), ...eventBase, payload: SessionOpenedPayloadSchema });
+export const SessionCashMovedEventSchema = z.object({ eventType: z.literal("session.cash_moved"), ...eventBase, payload: SessionCashMovedPayloadSchema });
+export const SessionClosedEventSchema = z.object({ eventType: z.literal("session.closed"), ...eventBase, payload: SessionClosedPayloadSchema });
+
+export const TillEventSchema = z.discriminatedUnion("eventType", [SaleEventSchema, RefundEventSchema, SessionOpenedEventSchema, SessionCashMovedEventSchema, SessionClosedEventSchema]);
 
 export const EventBatchSchema = z.object({ events: z.array(TillEventSchema).min(1).max(200) });
 
@@ -104,3 +118,7 @@ export interface CatalogueDelta {
   }>;
   serverTime: string;
 }
+
+export type SessionOpenedPayload = z.infer<typeof SessionOpenedPayloadSchema>;
+export type SessionCashMovedPayload = z.infer<typeof SessionCashMovedPayloadSchema>;
+export type SessionClosedPayload = z.infer<typeof SessionClosedPayloadSchema>;

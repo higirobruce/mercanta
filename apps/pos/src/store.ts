@@ -30,6 +30,7 @@ export class LocalStore {
       CREATE TRIGGER IF NOT EXISTS sale_event_no_delete BEFORE DELETE ON sale_event BEGIN SELECT RAISE(ABORT, 'sale_event is append-only'); END;
     `);
     this.db.exec("CREATE TABLE IF NOT EXISTS fiscal_doc (seq INTEGER PRIMARY KEY, cursor INTEGER NOT NULL, doc TEXT NOT NULL)");
+    this.db.exec("CREATE TABLE IF NOT EXISTS login_lock (cashier_id TEXT PRIMARY KEY, failures INTEGER NOT NULL, locked_until INTEGER)");
     // v2 (Slice 2): event type column and stocked flag. Migrations are idempotent so older dev databases upgrade in place.
     const cols = (t: string) => (this.db.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[]).map((c) => c.name);
     if (!cols("sale_event").includes("event_type")) this.db.exec("ALTER TABLE sale_event ADD COLUMN event_type TEXT NOT NULL DEFAULT 'sale.completed'");
@@ -144,6 +145,13 @@ export class LocalStore {
   fiscalDoc(seq: number): Record<string, unknown> | null {
     const r = this.db.prepare("SELECT doc FROM fiscal_doc WHERE seq=?").get(seq) as { doc: string } | undefined;
     return r ? (JSON.parse(r.doc) as Record<string, unknown>) : null;
+  }
+  getLock(cashierId: string): { failures: number; lockedUntilMs: number | null } {
+    const r = this.db.prepare("SELECT failures, locked_until FROM login_lock WHERE cashier_id=?").get(cashierId) as { failures: number; locked_until: number | null } | undefined;
+    return { failures: r?.failures ?? 0, lockedUntilMs: r?.locked_until ?? null };
+  }
+  setLock(cashierId: string, s: { failures: number; lockedUntilMs: number | null }) {
+    this.db.prepare("INSERT INTO login_lock(cashier_id,failures,locked_until) VALUES(?,?,?) ON CONFLICT(cashier_id) DO UPDATE SET failures=excluded.failures, locked_until=excluded.locked_until").run(cashierId, s.failures, s.lockedUntilMs);
   }
   pendingCount(): number {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state='pending'").get() as { n: number }).n;

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { EscPosPrinterSimulator } from "@mercanta/hardware";
+import { generateSigningKey, hashPin, signBundle, type BundleCashier } from "@mercanta/auth";
 import type { CatalogueDelta, EventBatchResult, TillEvent } from "@mercanta/contracts";
 import { SaleBlockedError, StockRefusedError, TillAgent } from "./agent.js";
 import { LocalStore } from "./store.js";
@@ -32,10 +33,20 @@ class FakeApi {
   rraUp = true;
   lastRra: number | null = null;
   fiscalDocs: Array<Record<string, unknown>> = [];
+  key = generateSigningKey();
+  cashiers: BundleCashier[] = [
+    { id: "c-alice", name: "Alice", role: "cashier", active: true, pin: hashPin("1111") },
+    { id: "c-sam", name: "Sam", role: "supervisor", active: true, pin: hashPin("2222") },
+    { id: "c-mary", name: "Mary", role: "manager", active: true, pin: hashPin("3333") },
+  ];
   fetch: typeof fetch = async (input, init) => {
     const url = String(input);
     this.calls.push(url);
     if (this.down) throw new Error("ECONNREFUSED");
+    if (url.includes("/credentials")) {
+      const t = this.now();
+      return new Response(JSON.stringify(signBundle({ tillId: TILL, issuedAt: new Date(t).toISOString(), validUntil: new Date(t + 72 * 3_600_000).toISOString(), cashiers: this.cashiers }, this.key.privateKeyPem)), { status: 200 });
+    }
     if (url.includes("/fiscal")) {
       if (this.rraUp) this.lastRra = this.now();
       const after = Number(new URL(url).searchParams.get("after") ?? 0);
@@ -295,5 +306,111 @@ describe("refunds on the till", () => {
     const { agent } = mk(api);
     await agent.syncNow();
     await expect(agent.refund({ seq: 99, lines: [{ lineNo: 1, quantity: "1" }] })).rejects.toThrow(/No sale/);
+  });
+});
+
+describe("cashier login, sessions and approvals (ADR 004)", () => {
+  const RICE = "2990000000011";
+  const sellRice = (agent: TillAgent) => agent.sell({ lines: [{ barcode: RICE, quantity: "1" }], tendered: "7000" });
+
+  it("cannot log in before the first sync; then logs in offline with the right PIN only", async () => {
+    const api = new FakeApi();
+    const { agent } = mk(api, undefined, { requireLogin: true });
+    expect(() => agent.login("c-alice", "1111")).toThrowError(expect.objectContaining({ code: "NO_CREDENTIALS" }));
+    await agent.syncNow();
+    api.down = true;
+    expect(agent.cashiers().map((c) => c.name)).toEqual(["Alice", "Sam", "Mary"]);
+    expect(JSON.stringify(agent.cashiers())).not.toContain("hash");
+    expect(() => agent.login("c-alice", "9999")).toThrowError(expect.objectContaining({ code: "BAD_PIN", extra: { attemptsLeft: 4 } }));
+    expect(agent.login("c-alice", "1111")).toMatchObject({ id: "c-alice", role: "cashier" });
+  });
+
+  it("locks a user for 15 minutes after 5 wrong PINs, and the lock survives a restart", async () => {
+    const api = new FakeApi();
+    const a = mk(api, undefined, { requireLogin: true });
+    await a.agent.syncNow();
+    for (let i = 0; i < 4; i++) expect(() => a.agent.login("c-alice", "0000")).toThrowError(expect.objectContaining({ code: "BAD_PIN" }));
+    expect(() => a.agent.login("c-alice", "0000")).toThrowError(expect.objectContaining({ code: "LOCKED" }));
+    expect(() => a.agent.login("c-alice", "1111")).toThrowError(expect.objectContaining({ code: "LOCKED" })); // even the right PIN
+    a.store.close();
+    const b = mk(api, a.path, { requireLogin: true, now: a.clock.now });
+    expect(() => b.agent.login("c-alice", "1111")).toThrowError(expect.objectContaining({ code: "LOCKED" }));
+    a.clock.advance(16 * 60_000);
+    expect(b.agent.login("c-alice", "1111").id).toBe("c-alice");
+    expect(b.agent.login("c-sam", "2222").id).toBe("c-sam"); // other users were never locked
+  });
+
+  it("refuses logins once the bundle is older than its validity, and a revoked user after the next sync", async () => {
+    const api = new FakeApi();
+    const { agent, clock } = mk(api, undefined, { requireLogin: true });
+    await agent.syncNow();
+    api.down = true;
+    clock.advance(73 * H);
+    expect(() => agent.login("c-alice", "1111")).toThrowError(expect.objectContaining({ code: "CREDENTIALS_STALE" }));
+    api.down = false;
+    api.cashiers = api.cashiers.map((c) => (c.id === "c-alice" ? { ...c, active: false } : c));
+    expect(agent.login.bind(agent, "c-alice", "1111")).toThrow(); // still stale until a sync
+    await agent.syncNow();
+    expect(() => agent.login("c-alice", "1111")).toThrowError(expect.objectContaining({ code: "INACTIVE" }));
+    expect(agent.cashiers().map((c) => c.id)).not.toContain("c-alice");
+  });
+
+  it("rejects a bundle signed by a different key than the one pinned on first contact", async () => {
+    const api = new FakeApi();
+    const { agent } = mk(api, undefined, { requireLogin: true });
+    await agent.syncNow();
+    api.key = generateSigningKey();
+    await agent.syncNow();
+    expect(agent.state().lastError).toContain("pinned key");
+  });
+
+  it("requires login and an open session to sell; sale carries cashier, session and bundle version", async () => {
+    const api = new FakeApi();
+    const { agent, store } = mk(api, undefined, { requireLogin: true });
+    await agent.syncNow();
+    await expect(sellRice(agent)).rejects.toMatchObject({ code: "LOGIN_REQUIRED" });
+    agent.login("c-alice", "1111");
+    await expect(sellRice(agent)).rejects.toMatchObject({ code: "SESSION_REQUIRED" });
+    const sess = agent.openSession("20000");
+    await sellRice(agent);
+    const p = JSON.parse(store.getEvent(2)!.payload);
+    expect(p).toMatchObject({ cashierId: "c-alice", sessionId: sess.sessionId });
+    expect(p.bundleVersion).toHaveLength(12);
+  });
+
+  it("closes a session with expected cash from its own events and reports the variance; closing logs out", async () => {
+    const api = new FakeApi();
+    const { agent } = mk(api, undefined, { requireLogin: true });
+    await agent.syncNow();
+    agent.login("c-alice", "1111");
+    agent.openSession("20000");
+    await sellRice(agent); // +6500
+    expect(() => agent.cashMove("out", "500", "supplies")).toThrowError(expect.objectContaining({ code: "APPROVAL_REQUIRED" }));
+    expect(() => agent.cashMove("out", "500", "supplies", { id: "c-alice", pin: "1111" })).toThrowError(expect.objectContaining({ code: "NOT_ALLOWED" }));
+    agent.cashMove("out", "500", "supplies", { id: "c-sam", pin: "2222" });
+    agent.cashMove("in", "100", "change top-up");
+    expect(agent.expectedCash()).toBe("26100.0000");
+    const r = agent.closeSession("26000");
+    expect(r).toEqual({ expected: "26100.0000", counted: "26000.0000", variance: "-100.0000" });
+    expect(agent.currentSession()).toBeNull();
+    expect(agent.loggedIn).toBeNull();
+    await agent.syncNow();
+    expect([...api.accepted.values()].map((e) => e.eventType)).toEqual(["session.opened", "sale.completed", "session.cash_moved", "session.cash_moved", "session.closed"]);
+    expect(agent.recentSales()).toHaveLength(1); // session events are not receipts
+  });
+
+  it("a refund needs a supervisor or manager PIN; a cashier cannot approve their own refund", async () => {
+    const api = new FakeApi();
+    const { agent, store } = mk(api, undefined, { requireLogin: true });
+    await agent.syncNow();
+    agent.login("c-alice", "1111");
+    agent.openSession("0");
+    const sale = await sellRice(agent);
+    await expect(agent.refund({ seq: sale.seq, lines: [{ lineNo: 1, quantity: "1" }] })).rejects.toMatchObject({ code: "APPROVAL_REQUIRED" });
+    await expect(agent.refund({ seq: sale.seq, lines: [{ lineNo: 1, quantity: "1" }], approver: { id: "c-alice", pin: "1111" } })).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+    await expect(agent.refund({ seq: sale.seq, lines: [{ lineNo: 1, quantity: "1" }], approver: { id: "c-sam", pin: "0000" } })).rejects.toMatchObject({ code: "BAD_PIN" });
+    expect(store.eventsOfType("sale.refunded")).toHaveLength(0); // nothing committed by the failed attempts
+    const r = await agent.refund({ seq: sale.seq, lines: [{ lineNo: 1, quantity: "1" }], approver: { id: "c-mary", pin: "3333" } });
+    expect(JSON.parse(store.getEvent(r.seq)!.payload)).toMatchObject({ approvedBy: "c-mary", cashierId: "c-alice" });
   });
 });

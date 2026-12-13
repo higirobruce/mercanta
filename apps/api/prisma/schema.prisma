@@ -103,6 +103,8 @@ model Sale {
   tillId          String        @map("till_id") @db.Uuid
   terminalSeq     BigInt        @map("terminal_seq")
   idempotencyKey  String        @unique @map("idempotency_key")
+  sessionId       String?       @map("session_id") @db.Uuid
+  bundleVersion   String?       @map("bundle_version")
   receiptNo       String        @map("receipt_no")
   cashierId       String        @map("cashier_id")
   occurredAt      DateTime      @map("occurred_at") @db.Timestamptz
@@ -235,6 +237,9 @@ model SaleRefund {
   tillId           String   @map("till_id") @db.Uuid
   terminalSeq      BigInt   @map("terminal_seq")
   idempotencyKey   String   @unique @map("idempotency_key")
+  approvedBy       String?  @map("approved_by")
+  sessionId        String?  @map("session_id") @db.Uuid
+  bundleVersion    String?  @map("bundle_version")
   originalSaleId   String   @map("original_sale_id") @db.Uuid
   receiptNo        String   @map("receipt_no")
   cashierId        String   @map("cashier_id")
@@ -301,4 +306,66 @@ model FiscalDocument {
   @@unique([sourceType, sourceId])
   @@index([tillId, seqNo])
   @@map("fiscal_document")
+}
+
+/// Cashier identity and PIN (ADR 004). Mutable on purpose (PIN change, revoke); every change bumps `version` and sets revokedAt on deactivation.
+model Cashier {
+  id         String    @id @db.Uuid
+  tenantId   String    @map("tenant_id") @db.Uuid
+  companyId  String    @map("company_id") @db.Uuid
+  branchId   String    @map("branch_id") @db.Uuid
+  name       String
+  role       String
+  pinHash    Json      @map("pin_hash")
+  active     Boolean   @default(true)
+  version    Int       @default(1)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt  DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+  @@map("cashier")
+}
+
+/// A till shift. Opening facts, cash movements and the close are separate immutable rows.
+model TillSession {
+  id            String   @id @db.Uuid
+  tenantId      String   @map("tenant_id") @db.Uuid
+  companyId     String   @map("company_id") @db.Uuid
+  branchId      String   @map("branch_id") @db.Uuid
+  locationId    String   @map("location_id") @db.Uuid
+  tillId        String   @map("till_id") @db.Uuid
+  cashierId     String   @map("cashier_id")
+  openedAt      DateTime @map("opened_at") @db.Timestamptz
+  openingFloat  Decimal  @map("opening_float") @db.Decimal(18, 4)
+  bundleVersion String?  @map("bundle_version")
+  idempotencyKey String  @unique @map("idempotency_key")
+  close         TillSessionClose?
+  @@map("till_session")
+}
+
+model TillSessionClose {
+  sessionId      String   @id @map("session_id") @db.Uuid
+  closedAt       DateTime @map("closed_at") @db.Timestamptz
+  cashierId      String   @map("cashier_id")
+  counted        Decimal  @db.Decimal(18, 4)
+  expectedClaimed Decimal @map("expected_claimed") @db.Decimal(18, 4)
+  expected       Decimal  @db.Decimal(18, 4)
+  variance       Decimal  @db.Decimal(18, 4)
+  idempotencyKey String   @unique @map("idempotency_key")
+  session        TillSession @relation(fields: [sessionId], references: [id])
+  @@map("till_session_close")
+}
+
+model TillCashMovement {
+  id         String   @id @db.Uuid
+  sessionId  String   @map("session_id") @db.Uuid
+  tillId     String   @map("till_id") @db.Uuid
+  cashierId  String   @map("cashier_id")
+  direction  String
+  amount     Decimal  @db.Decimal(18, 4)
+  reason     String
+  approvedBy String?  @map("approved_by")
+  occurredAt DateTime @map("occurred_at") @db.Timestamptz
+  idempotencyKey String @unique @map("idempotency_key")
+  @@index([sessionId])
+  @@map("till_cash_movement")
 }

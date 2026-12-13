@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, normalize } from "node:path";
 import { EscPosPrinterSimulator } from "@mercanta/hardware";
-import { NotFoundError, SaleBlockedError, StockRefusedError, TillAgent } from "./agent.js";
+import { AuthError, NotFoundError, SaleBlockedError, StockRefusedError, TillAgent } from "./agent.js";
 import { LocalStore } from "./store.js";
 
 const MIME: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".json": "application/json" };
@@ -31,6 +31,13 @@ export function startTillServer(opts: { port: number; agent: TillAgent; printer:
       if (url.pathname.startsWith("/api/refundable/")) return send(res, 200, agent.refundable(Number(url.pathname.split("/").pop())));
       if (url.pathname === "/api/refund" && req.method === "POST") return send(res, 201, await agent.refund(await readBody(req)));
       if (url.pathname.startsWith("/api/reprint/") && req.method === "POST") { await agent.reprint(Number(url.pathname.split("/").pop())); return send(res, 200, { ok: true }); }
+      if (url.pathname === "/api/cashiers") return send(res, 200, agent.cashiers());
+      if (url.pathname === "/api/login" && req.method === "POST") { const b = await readBody(req); return send(res, 200, agent.login(String(b.cashierId), String(b.pin))); }
+      if (url.pathname === "/api/logout" && req.method === "POST") { agent.logout(); return send(res, 200, { ok: true }); }
+      if (url.pathname === "/api/session/open" && req.method === "POST") return send(res, 201, agent.openSession(String((await readBody(req)).openingFloat ?? "0")));
+      if (url.pathname === "/api/session/expected") return send(res, 200, { expected: agent.expectedCash() });
+      if (url.pathname === "/api/session/cash" && req.method === "POST") { const b = await readBody(req); return send(res, 201, agent.cashMove(b.direction, String(b.amount), String(b.reason ?? ""), b.approver)); }
+      if (url.pathname === "/api/session/close" && req.method === "POST") return send(res, 200, agent.closeSession(String((await readBody(req)).counted)));
       if (url.pathname === "/api/sync" && req.method === "POST") { await agent.syncNow(); return send(res, 200, agent.state()); }
       // Simulator controls (hardware/network faults) used by demos and E2E tests.
       if (url.pathname === "/sim/network" && req.method === "POST") { agent.networkUp = Boolean((await readBody(req)).online); return send(res, 200, { online: agent.networkUp }); }
@@ -49,6 +56,7 @@ export function startTillServer(opts: { port: number; agent: TillAgent; printer:
     } catch (e) {
       if (e instanceof SaleBlockedError) return send(res, 409, { code: "SALE_BLOCKED", reason: e.reason, message: e.message });
       if (e instanceof StockRefusedError) return send(res, 409, { code: e.code, items: e.items, message: e.message });
+      if (e instanceof AuthError) return send(res, e.code === "NOT_ALLOWED" ? 403 : 401, { code: e.code, message: e.message, ...e.extra });
       if (e instanceof NotFoundError) return send(res, 404, { code: "NOT_FOUND", message: e.message });
       send(res, 400, { code: "BAD_REQUEST", message: e instanceof Error ? e.message : String(e) });
     }
@@ -69,6 +77,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     apiBase: process.env.API_BASE ?? "http://localhost:3000/api/v1",
     store: new LocalStore(join(dataDir, "till.sqlite")),
     printer,
+    requireLogin: process.env.REQUIRE_LOGIN !== "0",
   });
   agent.startBackgroundSync(Number(process.env.SYNC_INTERVAL_MS ?? 3000));
   const uiDir = process.env.UI_DIR ?? join(process.cwd(), "dist-ui");

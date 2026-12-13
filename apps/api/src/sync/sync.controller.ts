@@ -1,12 +1,13 @@
 import { Body, Controller, Delete, Get, Inject, Param, Post, Query, Req, UseGuards } from "@nestjs/common";
 import { DeviceGuard } from "../auth.js";
+import { CredentialsService } from "../credentials/credentials.service.js";
 import { FiscalService } from "../fiscal/fiscal.service.js";
 import { SyncService } from "./sync.service.js";
 
 @Controller("sync/terminals/:tillId")
 @UseGuards(DeviceGuard)
 export class SyncController {
-  constructor(@Inject(SyncService) private readonly sync: SyncService, @Inject(FiscalService) private readonly fiscal: FiscalService) {}
+  constructor(@Inject(SyncService) private readonly sync: SyncService, @Inject(FiscalService) private readonly fiscal: FiscalService, @Inject(CredentialsService) private readonly creds: CredentialsService) {}
 
   @Get("catalogue")
   catalogue(@Query("since") since?: string) {
@@ -38,6 +39,11 @@ export class SyncController {
   @Get("fiscal")
   async fiscalDocs(@Req() req: { till: { id: string } }, @Query("after") after = "0") {
     return this.fiscal.forTill(req.till.id, Number(after) || 0);
+  }
+
+  @Get("credentials")
+  credentials(@Req() req: { till: { id: string; companyId: string; branchId: string } }) {
+    return this.creds.bundleFor(req.till);
   }
 
   @Get("status")

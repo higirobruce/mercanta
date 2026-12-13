@@ -1,6 +1,7 @@
 import "reflect-metadata";
 import { PrismaClient } from "@prisma/client";
 import { costOf, dec, postOpening } from "@mercanta/domain";
+import { hashPin } from "@mercanta/auth";
 import { hashToken } from "./auth.js";
 import { postJournal } from "./finance/posting.js";
 
@@ -11,7 +12,16 @@ export const IDS = {
   shop: "01900000-0000-7000-8000-000000000004",
   till1: "01900000-0000-7000-8000-0000000000a1",
   till2: "01900000-0000-7000-8000-0000000000a2",
+  alice: "01900000-0000-7000-8000-0000000000c1",
+  sam: "01900000-0000-7000-8000-0000000000c2",
+  mary: "01900000-0000-7000-8000-0000000000c3",
 };
+/** Demo credentials. PINs are published here on purpose: this is seed data for demos and tests, never for production. */
+export const DEMO_CASHIERS = [
+  { id: IDS.alice, name: "Alice (cashier)", role: "cashier", pin: "1111" },
+  { id: IDS.sam, name: "Sam (supervisor)", role: "supervisor", pin: "2222" },
+  { id: IDS.mary, name: "Mary (manager)", role: "manager", pin: "3333" },
+] as const;
 export const DEV_TILL_TOKENS: Record<string, string> = { [IDS.till1]: "dev-till-token-1", [IDS.till2]: "dev-till-token-2" };
 
 function ean13(body12: string): string {
@@ -53,6 +63,9 @@ export async function seedDemo(prisma: PrismaClient): Promise<void> {
       where: { id }, update: { deviceTokenHash: hash },
       create: { id, tenantId: IDS.tenant, companyId: IDS.company, branchId: IDS.branch, locationId: IDS.shop, name, deviceTokenHash: hash },
     });
+  }
+  for (const c of DEMO_CASHIERS) {
+    await prisma.cashier.upsert({ where: { id: c.id }, update: {}, create: { id: c.id, tenantId: IDS.tenant, companyId: IDS.company, branchId: IDS.branch, name: c.name, role: c.role, pinHash: { ...hashPin(c.pin) } } });
   }
   await prisma.taxCategory.upsert({ where: { code: "A" }, update: {}, create: { code: "A", rate: "0.00", rraCode: "A" } });
   await prisma.taxCategory.upsert({ where: { code: "B" }, update: {}, create: { code: "B", rate: "18.00", rraCode: "B" } });
