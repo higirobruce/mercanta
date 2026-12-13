@@ -18,6 +18,26 @@ export interface FiscalBlock {
   lines?: string[];
 }
 
+export interface FiscalDocLines {
+  kind: string; fiscalReceiptNo: number; receiptCounter: string; sdcId: string; sdcDateTime: string; internalData: string; signature: string; qrPayload: string;
+}
+
+const groups4 = (v: string) => v.replace(/(.{4})/g, "$1 ").trim();
+
+/** Receipt lines for a provider-acknowledged fiscal document (S3 §7.24-7.29 fields). Only call with a stored provider response. */
+export function fiscalLines(d: FiscalDocLines, issuedAfterSale: boolean): string[] {
+  const out = [
+    d.kind === "NR" ? "FISCAL REFUND (NR)" : "FISCAL RECEIPT (NS)",
+    `Receipt no: ${d.fiscalReceiptNo}   Counter: ${d.receiptCounter}`,
+    `SDC: ${d.sdcId}   ${d.sdcDateTime.replace("T", " ").slice(0, 19)}`,
+    `Internal data: ${groups4(d.internalData)}`,
+    `Signature: ${groups4(d.signature)}`,
+    `QR: ${d.qrPayload}`,
+  ];
+  if (issuedAfterSale) out.push("Fiscalised after the sale; the first ticket was provisional");
+  return out;
+}
+
 export interface ReceiptData {
   storeName: string;
   receiptNo: string;

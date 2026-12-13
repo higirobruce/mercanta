@@ -42,7 +42,7 @@ afterAll(async () => {
   await prisma.$disconnect();
 });
 beforeEach(async () => {
-  await prisma.$executeRawUnsafe(`TRUNCATE journal_line, journal_entry, sale_refund_line, sale_refund, stock_reservation, sale, sale_line, sale_payment, stock_movement, outbox_event, sync_conflict, barcode, product, till, tax_category, location, branch, company, tenant CASCADE`);
+  await prisma.$executeRawUnsafe(`TRUNCATE fiscal_document, journal_line, journal_entry, sale_refund_line, sale_refund, stock_reservation, sale, sale_line, sale_payment, stock_movement, outbox_event, sync_conflict, barcode, product, till, tax_category, location, branch, company, tenant CASCADE`);
   await seedDemo(prisma);
 });
 
@@ -61,7 +61,7 @@ describe("sync ingestion", () => {
     expect(detail.body.lines[0]).toMatchObject({ sku: "RICE-5KG", name: "Rice 5kg", unit: "pc", quantity: "2.000000", unitPrice: "6500.0000" });
     expect(detail.body.movements).toHaveLength(1);
     expect(detail.body.movements[0]).toMatchObject({ quantity: "-2.000000", type: "sale" });
-    expect(detail.body.fiscalStatus).toBe("not_submitted");
+    expect(detail.body.fiscalStatus).toBe("acknowledged");
 
     const bal = await request(app.getHttpServer()).get("/api/v1/admin/stock/balances").set(admin).expect(200);
     expect(bal.body.find((b: { sku: string }) => b.sku === "RICE-5KG").quantity).toBe("118.000000"); // 120 - 2

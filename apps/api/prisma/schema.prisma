@@ -276,3 +276,29 @@ model StockReservation {
   @@index([productId, locationId])
   @@map("stock_reservation")
 }
+
+/// Provider-acknowledged fiscal document for a sale (NS) or refund (NR). Only rows here may be presented as fiscalized. Append-only.
+model FiscalDocument {
+  id              String   @id @db.Uuid
+  seqNo           BigInt   @unique @default(autoincrement()) @map("seq_no")
+  tenantId        String   @map("tenant_id") @db.Uuid
+  companyId       String   @map("company_id") @db.Uuid
+  branchId        String   @map("branch_id") @db.Uuid
+  tillId          String   @map("till_id") @db.Uuid
+  terminalSeq     BigInt   @map("terminal_seq")
+  sourceType      String   @map("source_type")
+  sourceId        String   @map("source_id") @db.Uuid
+  kind            String
+  providerId      String   @map("provider_id")
+  fiscalReceiptNo Int      @map("fiscal_receipt_no")
+  receiptCounter  String   @map("receipt_counter")
+  sdcId           String   @map("sdc_id")
+  sdcDateTime     DateTime @map("sdc_date_time") @db.Timestamptz
+  internalData    String   @map("internal_data")
+  signature       String
+  qrPayload       String   @map("qr_payload")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+  @@unique([sourceType, sourceId])
+  @@index([tillId, seqNo])
+  @@map("fiscal_document")
+}

@@ -29,6 +29,7 @@ export class LocalStore {
       CREATE TRIGGER IF NOT EXISTS sale_event_no_update BEFORE UPDATE ON sale_event BEGIN SELECT RAISE(ABORT, 'sale_event is append-only'); END;
       CREATE TRIGGER IF NOT EXISTS sale_event_no_delete BEFORE DELETE ON sale_event BEGIN SELECT RAISE(ABORT, 'sale_event is append-only'); END;
     `);
+    this.db.exec("CREATE TABLE IF NOT EXISTS fiscal_doc (seq INTEGER PRIMARY KEY, cursor INTEGER NOT NULL, doc TEXT NOT NULL)");
     // v2 (Slice 2): event type column and stocked flag. Migrations are idempotent so older dev databases upgrade in place.
     const cols = (t: string) => (this.db.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[]).map((c) => c.name);
     if (!cols("sale_event").includes("event_type")) this.db.exec("ALTER TABLE sale_event ADD COLUMN event_type TEXT NOT NULL DEFAULT 'sale.completed'");
@@ -134,6 +135,15 @@ export class LocalStore {
   stockEstimate(productId: string): string | null {
     const r = this.db.prepare("SELECT on_hand FROM stock_estimate WHERE product_id=?").get(productId) as { on_hand: string } | undefined;
     return r?.on_hand ?? null;
+  }
+  /** Provider-acknowledged fiscal documents received from the store server, keyed by the till's event seq. */
+  saveFiscalDocs(docs: Array<{ terminalSeq: number; cursor: number }>) {
+    const ins = this.db.prepare("INSERT OR IGNORE INTO fiscal_doc(seq,cursor,doc) VALUES(?,?,?)");
+    for (const d of docs) ins.run(d.terminalSeq, d.cursor, JSON.stringify(d));
+  }
+  fiscalDoc(seq: number): Record<string, unknown> | null {
+    const r = this.db.prepare("SELECT doc FROM fiscal_doc WHERE seq=?").get(seq) as { doc: string } | undefined;
+    return r ? (JSON.parse(r.doc) as Record<string, unknown>) : null;
   }
   pendingCount(): number {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state='pending'").get() as { n: number }).n;

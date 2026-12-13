@@ -3,15 +3,41 @@ import { Prisma } from "@prisma/client";
 import { costOf, dec as d, postAdjustment, uuidv7 } from "@mercanta/domain";
 import { postJournal } from "../finance/posting.js";
 import { AdminGuard } from "../auth.js";
+import { MockVsdc, type FiscalProvider } from "@mercanta/fiscal";
+import { FISCAL_PROVIDER, FiscalService } from "../fiscal/fiscal.service.js";
 import { PrismaService } from "../prisma.service.js";
 
 const dec = (v: { toFixed(n: number): string }, n = 4) => v.toFixed(n);
+const fiscalDoc = (d?: { kind: string; fiscalReceiptNo: number; receiptCounter: string; sdcId: string; sdcDateTime: Date; signature: string; internalData: string } | null) =>
+  d ? { kind: d.kind, fiscalReceiptNo: d.fiscalReceiptNo, receiptCounter: d.receiptCounter, sdcId: d.sdcId, sdcDateTime: d.sdcDateTime, internalData: d.internalData, signature: d.signature } : null;
 const dec4 = (v: { toFixed(n: number): string }) => v.toFixed(4);
 
 @Controller("admin")
 @UseGuards(AdminGuard)
 export class AdminController {
-  constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}
+  constructor(@Inject(PrismaService) private readonly prisma: PrismaService, @Inject(FiscalService) private readonly fiscal: FiscalService, @Inject(FISCAL_PROVIDER) private readonly provider: FiscalProvider) {}
+
+  @Get("fiscal")
+  async fiscalStatus() {
+    const [h, pending, recent] = await Promise.all([this.fiscal.health(), this.fiscal.pendingCount(), this.prisma.fiscalDocument.findMany({ orderBy: { seqNo: "desc" }, take: 50 })]);
+    return {
+      provider: h, pending, lastError: this.fiscal.lastError,
+      note: "Mock provider: no RRA connectivity, no compliance claim.",
+      recent: recent.map((d) => ({ fiscalReceiptNo: d.fiscalReceiptNo, receiptCounter: d.receiptCounter, kind: d.kind, sourceType: d.sourceType, sourceId: d.sourceId, sdcDateTime: d.sdcDateTime })),
+    };
+  }
+
+  /** Demo/test switch for the mock provider only. */
+  @Post("fiscal/sim")
+  fiscalSim(@Body() body: { localDown?: boolean; rraLinkUp?: boolean }) {
+    if (!(this.provider instanceof MockVsdc)) throw new BadRequestException({ code: "NOT_A_MOCK" });
+    if (typeof body.localDown === "boolean") this.provider.localDown = body.localDown;
+    if (typeof body.rraLinkUp === "boolean") this.provider.rraLinkUp = body.rraLinkUp;
+    return { localDown: this.provider.localDown, rraLinkUp: this.provider.rraLinkUp };
+  }
+
+  @Post("fiscal/retry")
+  fiscalRetry() { return this.fiscal.fiscalizePending(); }
 
   @Get("sales")
   async sales(@Query("limit") limit = "50") {
@@ -27,14 +53,17 @@ export class AdminController {
     const conflicts = await this.prisma.syncConflict.findMany({ where: { tillId: s.tillId, details: { path: ["saleId"], equals: id } } });
     const refunds = await this.prisma.saleRefund.findMany({ where: { originalSaleId: id }, include: { lines: true }, orderBy: { occurredAt: "asc" } });
     const entries = await this.prisma.journalEntry.findMany({ where: { OR: [{ sourceType: "sale", sourceId: id }, { sourceType: "refund", sourceId: { in: refunds.map((r) => r.id) } }] }, include: { lines: { orderBy: { lineNo: "asc" } } }, orderBy: { postedAt: "asc" } });
+    const docs = await this.prisma.fiscalDocument.findMany({ where: { OR: [{ sourceType: "sale", sourceId: id }, { sourceType: "refund", sourceId: { in: refunds.map((r) => r.id) } }] } });
+    const saleDoc = docs.find((x) => x.sourceType === "sale");
     return {
       id: s.id, receiptNo: s.receiptNo, tillId: s.tillId, cashierId: s.cashierId, occurredAt: s.occurredAt, receivedAt: s.receivedAt, currency: s.currency,
       subtotal: dec(s.subtotal), taxTotal: dec(s.taxTotal), total: dec(s.total),
       flags: conflicts.map((c) => c.kind),
-      fiscalStatus: "not_submitted", // fiscal lifecycle arrives in Slice 3; never shown as fiscalized
+      fiscal: fiscalDoc(saleDoc),
+      fiscalStatus: saleDoc ? "acknowledged" : "pending", // "acknowledged" only when the provider's response is stored
       lines: s.lines.map((l) => ({ lineNo: l.lineNo, sku: l.sku, name: l.name, unit: l.unit, quantity: dec(l.quantity, 6), unitPrice: dec(l.unitPrice), taxCode: l.taxCode, taxRate: dec(l.taxRate, 2), lineTotal: dec(l.lineTotal) })),
       payments: s.payments.map((p) => ({ method: p.method, amount: dec(p.amount), tendered: dec(p.tendered), change: dec(p.change) })),
-      refunds: refunds.map((r) => ({ id: r.id, receiptNo: r.receiptNo, total: dec4(r.total), taxTotal: dec4(r.taxTotal), occurredAt: r.occurredAt, lines: r.lines.map((l) => ({ lineNo: l.saleLineNo, quantity: l.quantity.toFixed(6), lineTotal: dec4(l.lineTotal) })) })),
+      refunds: refunds.map((r) => ({ fiscal: fiscalDoc(docs.find((x) => x.sourceId === r.id)), id: r.id, receiptNo: r.receiptNo, total: dec4(r.total), taxTotal: dec4(r.taxTotal), occurredAt: r.occurredAt, lines: r.lines.map((l) => ({ lineNo: l.saleLineNo, quantity: l.quantity.toFixed(6), lineTotal: dec4(l.lineTotal) })) })),
       journal: entries.map((e) => ({ id: e.id, postingType: e.postingType, postedAt: e.postedAt, lines: e.lines.map((l) => ({ account: l.accountCode, debit: dec4(l.debit), credit: dec4(l.credit) })) })),
       movements: movements.map((m) => ({ id: m.id, productId: m.productId, locationId: m.locationId, quantity: dec(m.quantity, 6), type: m.movementType, occurredAt: m.occurredAt })),
     };

@@ -102,7 +102,7 @@ test("offline cash sale survives network loss and terminal restart, syncs once, 
   await expect(page.getByTestId("lines")).toContainText("Rice 5kg");
   await expect(page.getByTestId("movements")).toContainText("-1");
   await expect(page.getByTestId("movements")).toContainText("-2");
-  await expect(page.getByTestId("fiscal")).toContainText("not submitted");
+  await expect(page.getByTestId("fiscal")).toContainText("acknowledged");
   await page.goto(`http://localhost:3101/stock`);
   const rice = page.getByTestId("balances").getByRole("row", { name: /RICE-5KG/ });
   await expect(rice).toContainText("119"); // 120 opening - 1
@@ -125,6 +125,29 @@ test("offline cash sale survives network loss and terminal restart, syncs once, 
   await expect(page.getByTestId("balanced")).toContainText("balanced");
   await page.goto(`http://localhost:3101/stock`);
   await expect(page.getByTestId("balances").getByRole("row", { name: /RICE-5KG/ })).toContainText("120");
+
+  // Fiscal: the earlier sale was fiscalized by the (mock) provider once it synced; a provider outage leaves new sales visibly unfiscalized, then catches up.
+  await page.goto(`${AGENT}/`);
+  await expect(page.getByTestId("fiscal-1")).toContainText("Fiscal #");
+  await page.goto(`http://localhost:3101/sales/${sales[0].id}`);
+  await expect(page.getByTestId("fiscal-doc")).toContainText("NS #");
+  const sim = (body: object) => fetch(`${API}/admin/fiscal/sim`, { method: "POST", headers: { ...admin, "content-type": "application/json" }, body: JSON.stringify(body) });
+  await sim({ localDown: true });
+  await page.goto(`${AGENT}/`);
+  await expect(page.getByTestId("net")).toHaveText("Online", { timeout: 15_000 });
+  await page.getByTestId("scan").fill(SODA);
+  await page.getByTestId("add").click();
+  await page.getByTestId("tendered").fill("1000");
+  await page.getByTestId("pay-cash").click();
+  await expect(page.getByTestId("done")).toContainText("Not a fiscal receipt yet");
+  await expect.poll(async () => (await adminGet("/admin/fiscal")).pending, { timeout: 15_000 }).toBe(1);
+  await page.goto(`http://localhost:3101/fiscal`);
+  await expect(page.getByTestId("fiscal-pending-count")).toHaveText("1");
+  await sim({ localDown: false });
+  await fetch(`${API}/admin/fiscal/retry`, { method: "POST", headers: admin });
+  await page.goto(`${AGENT}/`);
+  await page.getByTestId("sync-now").click();
+  await expect(page.getByTestId("fiscal-3")).toContainText("Fiscal #", { timeout: 15_000 });
 });
 
 test("the last unit is sold once; the second attempt is refused with a clear message and nothing is committed", async ({ page }) => {
@@ -146,5 +169,5 @@ test("the last unit is sold once; the second attempt is refused with a clear mes
       await expect(page.getByTestId("msg")).toContainText("available 0");
     }
   }
-  await expect.poll(async () => (await adminGet("/admin/sales")).length, { timeout: 15_000 }).toBe(2); // rice sale from the first test + this one
+  await expect.poll(async () => (await adminGet("/admin/sales")).length, { timeout: 15_000 }).toBe(3); // rice + soda from the first test, plus this one
 });

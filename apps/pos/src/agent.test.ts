@@ -27,10 +27,20 @@ class FakeApi {
   tillCount = 1;
   reserveStatus = 201;
   reserveItems: unknown[] = [];
+  now: () => number = Date.now;
+  /** Fiscal provider simulation: while rraUp the provider's confirmed RRA contact is "now"; otherwise it stays at the last value. */
+  rraUp = true;
+  lastRra: number | null = null;
+  fiscalDocs: Array<Record<string, unknown>> = [];
   fetch: typeof fetch = async (input, init) => {
     const url = String(input);
     this.calls.push(url);
     if (this.down) throw new Error("ECONNREFUSED");
+    if (url.includes("/fiscal")) {
+      if (this.rraUp) this.lastRra = this.now();
+      const after = Number(new URL(url).searchParams.get("after") ?? 0);
+      return new Response(JSON.stringify({ serverTime: "x", provider: { reachable: this.rraUp, lastRraContactAt: this.lastRra ? new Date(this.lastRra).toISOString() : null }, documents: this.fiscalDocs.filter((d) => (d.cursor as number) > after) }), { status: 200 });
+    }
     if (url.includes("/catalogue")) return new Response(JSON.stringify(catalogue), { status: 200 });
     if (url.includes("/stock")) return new Response(JSON.stringify({ serverTime: "x", tillCount: this.tillCount, items: catalogue.products.map((p) => ({ productId: p.productId, onHand: this.onHand })) }), { status: 200 });
     if (url.includes("/reservations")) return new Response(JSON.stringify({ items: this.reserveItems }), { status: this.reserveStatus });
@@ -55,6 +65,7 @@ function mk(api: FakeApi, path?: string, extra: Partial<ConstructorParameters<ty
   const printer = new EscPosPrinterSimulator();
   let t = Date.parse("2026-12-13T10:00:00Z");
   const clock = { now: () => t, advance: (ms: number) => { t += ms; } };
+  api.now = clock.now;
   const agent = new TillAgent({ tillId: TILL, deviceToken: "x", apiBase: "http://api/api/v1", store, printer, fetchFn: api.fetch, now: clock.now, ...extra });
   return { agent, store, printer, clock, path: p };
 }
@@ -146,6 +157,47 @@ describe("till agent", () => {
     api.down = false;
     await agent.syncNow();
     await agent.sell({ lines: [{ barcode: "2990000000011", quantity: "1" }], tendered: "7000" });
+  });
+
+  it("the fiscal window follows the provider's last RRA contact, not the till's sync: sync can work while fiscal sales stop", async () => {
+    const api = new FakeApi();
+    const { agent, clock } = mk(api);
+    await agent.syncNow();
+    api.rraUp = false; // store server reachable, but the VSDC has lost its RRA link
+    clock.advance(21 * H);
+    await agent.syncNow();
+    expect(agent.state().lastSyncAt).not.toBeNull();
+    expect(agent.state().operationalWindow.state).toBe("ok");
+    expect(agent.state().fiscalWindow.state).toBe("warn");
+    clock.advance(4 * H);
+    await agent.syncNow(); // sync succeeds, fiscal confirmation does not move
+    expect(agent.state().fiscalWindow.state).toBe("expired");
+    await expect(agent.sell({ lines: [{ barcode: "2990000000011", quantity: "1" }], tendered: "7000" })).rejects.toMatchObject({ reason: "FISCAL_WINDOW_EXPIRED" });
+    api.rraUp = true;
+    await agent.syncNow();
+    await agent.sell({ lines: [{ barcode: "2990000000011", quantity: "1" }], tendered: "7000" });
+  });
+
+  it("prints a provisional ticket at the sale and a fiscal receipt only once the provider's response has arrived", async () => {
+    const api = new FakeApi();
+    const { agent, printer } = mk(api);
+    await agent.syncNow();
+    const r = await agent.sell({ lines: [{ barcode: "2990000000011", quantity: "1" }], tendered: "7000" });
+    await agent.syncNow();
+    expect(printer.jobs[0]!.lines.join("\n")).toContain("NOT A FISCAL RECEIPT");
+    expect(agent.recentSales()[0]).toMatchObject({ fiscal: "pending", fiscalReceiptNo: null });
+    await agent.reprint(r.seq);
+    expect(printer.jobs[1]!.lines.join("\n")).toContain("NOT A FISCAL RECEIPT"); // nothing acknowledged yet
+    api.fiscalDocs.push({ cursor: 7, terminalSeq: r.seq, sourceType: "sale", kind: "NS", fiscalReceiptNo: 41, receiptCounter: "9/41 NS", sdcId: "SDC1", sdcDateTime: "2026-12-13T10:00:01.000Z", internalData: "ABCDEFGH12345678", signature: "1111222233334444", qrPayload: "q#r" });
+    await agent.syncNow();
+    expect(agent.recentSales()[0]).toMatchObject({ fiscal: "acknowledged", fiscalReceiptNo: 41 });
+    await agent.reprint(r.seq);
+    const text = printer.jobs[2]!.lines.join("\n");
+    expect(text).toContain("FISCAL RECEIPT (NS)");
+    expect(text).toContain("Signature: 1111 2222 3333 4444");
+    expect(text).not.toContain("NOT A FISCAL RECEIPT");
+    await agent.syncNow(); // cursor is persisted: the same document is not re-fetched
+    expect(api.calls.filter((c) => c.includes("/fiscal")).at(-1)).toContain("after=7");
   });
 
   it("a printer failure never loses the sale; it can be reprinted", async () => {

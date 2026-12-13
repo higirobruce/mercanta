@@ -1,12 +1,14 @@
 import { Module } from "@nestjs/common";
 import { AdminController } from "./admin/admin.controller.js";
 import { AdminGuard, DeviceGuard } from "./auth.js";
+import { MockVsdc } from "@mercanta/fiscal";
+import { FISCAL_PROVIDER, FiscalService } from "./fiscal/fiscal.service.js";
 import { PrismaService } from "./prisma.service.js";
 import { SyncController } from "./sync/sync.controller.js";
 import { SyncService } from "./sync/sync.service.js";
 
 @Module({
   controllers: [SyncController, AdminController],
-  providers: [PrismaService, SyncService, DeviceGuard, AdminGuard],
+  providers: [PrismaService, SyncService, FiscalService, { provide: FISCAL_PROVIDER, useFactory: () => new MockVsdc() }, DeviceGuard, AdminGuard],
 })
 export class AppModule {}

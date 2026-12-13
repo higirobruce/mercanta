@@ -1,7 +1,8 @@
+import type { FiscalDocLines } from "@mercanta/hardware";
 import type { CatalogueDelta, EventBatchResult, SaleCompletedPayload, SaleRefundedPayload, StockSnapshot, TillEvent } from "@mercanta/contracts";
 import { Decimal } from "decimal.js";
 import { RWF, canSell, dec, idempotencyKey, priceRefund, priceSale, qtyString, settleCash, uuidv7, windowStatus, FISCAL_WINDOW, OPERATIONAL_WINDOW, type CatalogueItem, type WindowConfig } from "@mercanta/domain";
-import { printReceipt, type PrinterAdapter, type ReceiptData } from "@mercanta/hardware";
+import { fiscalLines, printReceipt, type PrinterAdapter, type ReceiptData } from "@mercanta/hardware";
 import { LocalStore, type CatalogueRow } from "./store.js";
 
 export class SaleBlockedError extends Error {
@@ -27,7 +28,7 @@ export interface AgentOptions {
   fetchFn?: typeof fetch;
   operationalWindow?: WindowConfig;
   fiscalWindow?: WindowConfig;
-  /** When true, normal sales stop when the fiscal window expires (owner decision Q1). The fiscal window is confirmed by a successful server round trip (mock provider). */
+  /** When true, normal sales stop when the fiscal window expires (owner decision Q1). The fiscal window follows the provider's last confirmed RRA contact, as reported by the store server. */
   fiscalRequired?: boolean;
   batchSize?: number;
 }
@@ -70,7 +71,8 @@ export class TillAgent {
     const lastSync = s.getMeta("last_sync_at");
     const lastMs = lastSync ? Number(lastSync) : null;
     const op = windowStatus(lastMs, this.now, this.o.operationalWindow ?? OPERATIONAL_WINDOW);
-    const fi = windowStatus(lastMs, this.now, this.o.fiscalWindow ?? FISCAL_WINDOW);
+    const fiscalMs = this.fiscalConfirmedAt();
+    const fi = windowStatus(fiscalMs, this.now, this.o.fiscalWindow ?? FISCAL_WINDOW);
     return {
       tillId: this.o.tillId,
       online: this.networkUp && this.lastError === null,
@@ -80,14 +82,20 @@ export class TillAgent {
       lastSyncAt: lastMs ? new Date(lastMs).toISOString() : null,
       operationalWindow: op,
       fiscalWindow: fi,
-      canSell: canSell(this.now, lastMs, lastMs, { operational: this.o.operationalWindow, fiscal: this.o.fiscalWindow, fiscalRequired: this.o.fiscalRequired }),
+      canSell: canSell(this.now, lastMs, fiscalMs, { operational: this.o.operationalWindow, fiscal: this.o.fiscalWindow, fiscalRequired: this.o.fiscalRequired }),
       catalogueSize: (s.db.prepare("SELECT COUNT(*) AS n FROM catalogue_item").get() as { n: number }).n,
     };
   }
 
+  /** Last time the fiscal provider confirmed its own link to RRA, as reported by the store server (not the till's sync time). */
+  private fiscalConfirmedAt(): number | null {
+    const v = this.o.store.getMeta("fiscal_confirmed_at");
+    return v ? Number(v) : null;
+  }
+
   async sell(input: CartInput): Promise<{ seq: number; receiptNo: string; total: string; change: string; printed: boolean; receipt: ReceiptData }> {
     const lastMs = this.o.store.getMeta("last_sync_at");
-    const block = canSell(this.now, lastMs ? Number(lastMs) : null, lastMs ? Number(lastMs) : null, { operational: this.o.operationalWindow, fiscal: this.o.fiscalWindow, fiscalRequired: this.o.fiscalRequired });
+    const block = canSell(this.now, lastMs ? Number(lastMs) : null, this.fiscalConfirmedAt(), { operational: this.o.operationalWindow, fiscal: this.o.fiscalWindow, fiscalRequired: this.o.fiscalRequired });
     if (block.blocked) throw new SaleBlockedError(block.reason);
     const cart = input.lines.map((l) => {
       const row = l.barcode ? this.lookup(l.barcode) : this.lookup(l.sku ?? "");
@@ -108,7 +116,7 @@ export class TillAgent {
       return { eventId: uuidv7(this.now), payload, occurredAt };
     }, occurredAt);
     // The sale is durable from here. Printing is best-effort and can be repeated.
-    const receipt = this.receiptFor(payload, occurredAt);
+    const receipt = this.receiptFor(payload, occurredAt, seq);
     let printed = false;
     try {
       await printReceipt(this.o.printer, receipt);
@@ -167,7 +175,7 @@ export class TillAgent {
 
   async refund(input: RefundInput): Promise<{ seq: number; receiptNo: string; total: string; printed: boolean }> {
     const lastMs = this.o.store.getMeta("last_sync_at");
-    const block = canSell(this.now, lastMs ? Number(lastMs) : null, lastMs ? Number(lastMs) : null, { operational: this.o.operationalWindow, fiscal: this.o.fiscalWindow, fiscalRequired: this.o.fiscalRequired });
+    const block = canSell(this.now, lastMs ? Number(lastMs) : null, this.fiscalConfirmedAt(), { operational: this.o.operationalWindow, fiscal: this.o.fiscalWindow, fiscalRequired: this.o.fiscalRequired });
     if (block.blocked) throw new SaleBlockedError(block.reason);
     const orig = this.o.store.getEvent(input.seq);
     if (!orig || orig.eventType !== "sale.completed") throw new NotFoundError(`No sale with seq ${input.seq} on this till`);
@@ -194,7 +202,7 @@ export class TillAgent {
     }, occurredAt, "sale.refunded");
     let printed = false;
     try {
-      await printReceipt(this.o.printer, this.refundReceiptFor(payload, sale, occurredAt));
+      await printReceipt(this.o.printer, this.refundReceiptFor(payload, sale, occurredAt, seq));
       await this.o.printer.kickDrawer();
       printed = true;
     } catch { /* reprintable */ }
@@ -202,7 +210,7 @@ export class TillAgent {
     return { seq, receiptNo: payload.receiptNo, total: payload.total, printed };
   }
 
-  private refundReceiptFor(p: SaleRefundedPayload, sale: SaleCompletedPayload, occurredAt: string): ReceiptData {
+  private refundReceiptFor(p: SaleRefundedPayload, sale: SaleCompletedPayload, occurredAt: string, seq: number): ReceiptData {
     const lines = p.lines.map((l, i) => {
       const o = sale.lines.find((x) => x.lineNo === l.lineNo)!;
       return { ...o, lineNo: i + 1, quantity: l.quantity, lineTotal: l.lineTotal };
@@ -210,17 +218,23 @@ export class TillAgent {
     return {
       storeName: this.o.storeName, receiptNo: p.receiptNo, tillId: p.tillId, cashierId: p.cashierId, dateTime: occurredAt.replace("T", " ").slice(0, 16), kind: "refund", originalReceiptNo: p.originalReceiptNo,
       sale: { currency: p.currency, lines, taxSummary: p.taxSummary, subtotal: p.subtotal, taxTotal: p.taxTotal, total: p.total },
-      fiscal: { status: "pending" },
+      fiscal: this.fiscalBlock(seq),
     };
   }
 
-  private receiptFor(p: SaleCompletedPayload, occurredAt: string): ReceiptData {
+  /** Acknowledged only when the provider's response is stored locally; otherwise the receipt says it is not fiscal. */
+  private fiscalBlock(seq: number): ReceiptData["fiscal"] {
+    const d = this.o.store.fiscalDoc(seq) as unknown as FiscalDocLines | null;
+    return d ? { status: "acknowledged", lines: fiscalLines(d, true) } : { status: "pending" };
+  }
+
+  private receiptFor(p: SaleCompletedPayload, occurredAt: string, seq: number): ReceiptData {
     const pay = p.payments[0]!;
     return {
       storeName: this.o.storeName, receiptNo: p.receiptNo, tillId: p.tillId, cashierId: p.cashierId, dateTime: occurredAt.replace("T", " ").slice(0, 16),
       sale: { currency: p.currency, lines: p.lines, taxSummary: p.taxSummary, subtotal: p.subtotal, taxTotal: p.taxTotal, total: p.total },
       tendered: pay.tendered, change: pay.change,
-      fiscal: { status: "pending" }, // no fiscal provider until Slice 3: never claim fiscalization
+      fiscal: this.fiscalBlock(seq),
     };
   }
 
@@ -231,16 +245,16 @@ export class TillAgent {
       const rp = JSON.parse(ev.payload) as SaleRefundedPayload;
       const origSale = this.o.store.eventsOfType("sale.completed").map((e) => JSON.parse(e.payload) as SaleCompletedPayload).find((x) => x.saleId === rp.originalSaleId);
       if (!origSale) throw new NotFoundError("Original sale not on this till");
-      await printReceipt(this.o.printer, this.refundReceiptFor(rp, origSale, ev.occurredAt));
+      await printReceipt(this.o.printer, this.refundReceiptFor(rp, origSale, ev.occurredAt, seq));
       return;
     }
-    await printReceipt(this.o.printer, this.receiptFor(JSON.parse(ev.payload), ev.occurredAt));
+    await printReceipt(this.o.printer, this.receiptFor(JSON.parse(ev.payload), ev.occurredAt, seq));
   }
 
   recentSales() {
     return this.o.store.listEvents(20).map((e) => {
       const p = JSON.parse(e.payload) as SaleCompletedPayload | SaleRefundedPayload;
-      return { seq: e.seq, kind: e.eventType === "sale.refunded" ? "refund" : "sale", receiptNo: p.receiptNo, total: p.total, occurredAt: e.occurredAt, lines: p.lines.length };
+      return { seq: e.seq, kind: e.eventType === "sale.refunded" ? "refund" : "sale", receiptNo: p.receiptNo, total: p.total, occurredAt: e.occurredAt, lines: p.lines.length, fiscal: this.o.store.fiscalDoc(e.seq) ? "acknowledged" : "pending", fiscalReceiptNo: (this.o.store.fiscalDoc(e.seq) as { fiscalReceiptNo?: number } | null)?.fiscalReceiptNo ?? null };
     });
   }
 
@@ -307,7 +321,18 @@ export class TillAgent {
       // After our sales are acknowledged, take a fresh stock snapshot: the basis of the offline share (ADR 012).
       const snap = await this.http<StockSnapshot>("/stock");
       s.replaceStockEstimate(snap.items, snap.tillCount);
-      s.setMeta("last_sync_at", String(this.now)); // a full round trip succeeded: refresh windows
+      // Fiscal documents the provider has acknowledged for our sales, and the provider's last confirmed RRA contact (drives the fiscal window).
+      const fcur = Number(s.getMeta("fiscal_cursor") ?? 0);
+      const fis = await this.http<{ provider: { reachable: boolean; lastRraContactAt: string | null }; documents: Array<{ cursor: number; terminalSeq: number }> }>(`/fiscal?after=${fcur}`);
+      if (fis.documents.length) {
+        s.saveFiscalDocs(fis.documents);
+        s.setMeta("fiscal_cursor", String(Math.max(...fis.documents.map((d) => d.cursor))));
+      }
+      if (fis.provider.lastRraContactAt) {
+        const t = Date.parse(fis.provider.lastRraContactAt);
+        if (t > Number(s.getMeta("fiscal_confirmed_at") ?? 0)) s.setMeta("fiscal_confirmed_at", String(t));
+      }
+      s.setMeta("last_sync_at", String(this.now)); // a full round trip succeeded: refresh the operational window
       this.lastError = null;
     } catch (e) {
       this.lastError = String(e instanceof Error ? e.message : e);

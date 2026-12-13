@@ -47,3 +47,6 @@ Mercanta makes **no compliance claim**. Verified below means "stated in the cite
 
 ## Decisions requested from the product owner
 - **Q1.** What should the till do when the fiscal window expires (>= 24 h without VSDC-to-RRA connectivity)? Options: block sales; allow training-labelled non-fiscal tickets (not valid invoices); allow only a documented manual fallback. Default assumption in the ADR: block normal sales and show a prominent warning from hour 20.
+
+## Slice 3 note
+Implemented against a mock only (ADR 014). New open question: may a provisional, clearly non-fiscal ticket be handed to the customer when the VSDC cannot answer at the moment of sale, with the fiscal receipt issued afterwards inside the 24 h window? S3 §10 reads as "no". Needs RRA's written answer before any real deployment.

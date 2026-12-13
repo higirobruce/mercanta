@@ -14,7 +14,7 @@ interface Item { productId: string; sku: string; name: string; unit: string; tax
 interface CartLine { item: Item; code: string; qty: string }
 interface WinStatus { state: "ok" | "warn" | "critical" | "expired"; remainingMs: number }
 interface State { online: boolean; lastError: string | null; pending: number; operationalWindow: WinStatus; fiscalWindow: WinStatus; canSell: { blocked: boolean; reason?: string }; catalogueSize: number }
-interface Recent { seq: number; kind: "sale" | "refund"; receiptNo: string; total: string; occurredAt: string; lines: number }
+interface Recent { seq: number; kind: "sale" | "refund"; receiptNo: string; total: string; occurredAt: string; lines: number; fiscal?: "pending" | "acknowledged"; fiscalReceiptNo?: number | null }
 interface Refundable { seq: number; receiptNo: string; lines: Array<{ lineNo: number; name: string; unit: string; sold: string; remaining: string; unitPrice: string }> }
 
 const money = (v: string | Decimal) => new Decimal(v).toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
@@ -182,7 +182,7 @@ export function App() {
         <h4>{t(lang, "recent")}</h4>
         <ul data-testid="recent">
           {recent.slice(0, 5).map((r) => (
-            <li key={r.seq}>{r.kind === "refund" ? `${t(lang, "refund")} ` : ""}{r.receiptNo} · {money(r.total)} RWF <button onClick={() => void api(`/api/reprint/${r.seq}`, { method: "POST" })}>{t(lang, "reprint")}</button>{r.kind === "sale" && <button data-testid={`refund-${r.seq}`} disabled={blocked} onClick={() => void openRefund(r.seq)}>{t(lang, "refund")}</button>}</li>
+            <li key={r.seq}>{r.kind === "refund" ? `${t(lang, "refund")} ` : ""}{r.receiptNo} · {money(r.total)} RWF <span data-testid={`fiscal-${r.seq}`} className={r.fiscal === "acknowledged" ? "fiscal-ok" : "fiscal-pending"}>{r.fiscal === "acknowledged" ? `${t(lang, "fiscalOk")} #${r.fiscalReceiptNo}` : t(lang, "fiscalPending")}</span> <button onClick={() => void api(`/api/reprint/${r.seq}`, { method: "POST" })}>{t(lang, "reprint")}</button>{r.kind === "sale" && <button data-testid={`refund-${r.seq}`} disabled={blocked} onClick={() => void openRefund(r.seq)}>{t(lang, "refund")}</button>}</li>
           ))}
         </ul>
       </section>

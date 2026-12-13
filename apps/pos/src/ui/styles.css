@@ -19,3 +19,6 @@ table { width: 100%; border-collapse: collapse; background: #fff; } th, td { pad
 .done { margin-top: 14px; padding: 12px; background: #ecfdf3; border-radius: 8px; }
 .hint { color: #667085; } .recent { padding: 0 14px 14px; }
 .refund { margin: 0 14px 14px; padding: 12px; background: #fff; border-radius: 10px; }
+
+.fiscal-ok{color:#0a7a2f;font-size:.8em}
+.fiscal-pending{color:#a15c00;font-size:.8em}
