@@ -1,4 +1,4 @@
-import { Controller, Get, NotFoundException, Param, Query, UseGuards } from "@nestjs/common";
+import { Controller, Inject, Get, NotFoundException, Param, Query, UseGuards } from "@nestjs/common";
 import { AdminGuard } from "../auth.js";
 import { PrismaService } from "../prisma.service.js";
 
@@ -7,7 +7,7 @@ const dec = (v: { toFixed(n: number): string }, n = 4) => v.toFixed(n);
 @Controller("admin")
 @UseGuards(AdminGuard)
 export class AdminController {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}
 
   @Get("sales")
   async sales(@Query("limit") limit = "50") {

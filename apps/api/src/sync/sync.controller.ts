@@ -1,11 +1,11 @@
-import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from "@nestjs/common";
+import { Body, Controller, Inject, Get, Param, Post, Query, Req, UseGuards } from "@nestjs/common";
 import { DeviceGuard } from "../auth.js";
 import { SyncService } from "./sync.service.js";
 
 @Controller("sync/terminals/:tillId")
 @UseGuards(DeviceGuard)
 export class SyncController {
-  constructor(private readonly sync: SyncService) {}
+  constructor(@Inject(SyncService) private readonly sync: SyncService) {}
 
   @Get("catalogue")
   catalogue(@Query("since") since?: string) {

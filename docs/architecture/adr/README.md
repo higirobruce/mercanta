@@ -6,7 +6,7 @@ Format: Status, Context, Options considered, Decision, Consequences, Revisit whe
 |---|-------|--------|
 | 001 | TypeScript monorepo, NestJS, Prisma/PostgreSQL | Accepted |
 | 002 | Redis + BullMQ instead of a message broker | Accepted |
-| 003 | POS offline storage | Proposed (benchmark pending) |
+| 003 | POS offline storage | Accepted for Slice 1 (re-measure on target hardware) |
 | 004 | Offline cashier authentication | Accepted |
 | 005 | Reporting and BI | Accepted |
 | 006 | Money and quantity representation | Accepted |

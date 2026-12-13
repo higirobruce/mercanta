@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { Inject, Injectable } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { EventBatchSchema, type CatalogueDelta, type EventBatchResult, type EventResult, type TillEvent } from "@mercanta/contracts";
 import { uuidv7 } from "@mercanta/domain";
@@ -8,7 +8,7 @@ interface TillRow { id: string; tenantId: string; companyId: string; branchId: s
 
 @Injectable()
 export class SyncService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}
 
   async catalogue(since?: string): Promise<CatalogueDelta> {
     const sinceDate = since ? new Date(since) : new Date(0);

@@ -14,6 +14,7 @@
     "@mercanta/contracts": "workspace:*",
     "@mercanta/domain": "workspace:*",
     "@mercanta/hardware": "workspace:*",
+    "decimal.js": "^10.6.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },

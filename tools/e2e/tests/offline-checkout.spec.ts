@@ -1,0 +1,109 @@
+import { expect, test } from "@playwright/test";
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const ROOT = join(import.meta.dirname, "../../..");
+const TILL = "01900000-0000-7000-8000-0000000000a1";
+const API = "http://localhost:3100/api/v1";
+const AGENT = "http://127.0.0.1:4101";
+
+function ean13(body12: string): string {
+  const s = [...body12].reduce((a, d, i) => a + Number(d) * (i % 2 === 0 ? 1 : 3), 0);
+  return body12 + String((10 - (s % 10)) % 10);
+}
+// Demo barcodes: prefix 299 + product index (see apps/api/src/seed.ts). RICE-5KG is the first product (0x101), SODA-500ML the 7th.
+const RICE = ean13("299" + String(0x101).padStart(9, "0"));
+const SODA = ean13("299" + String(0x107).padStart(9, "0"));
+
+const admin = { "x-api-key": "dev-admin-key" };
+const adminGet = async (p: string) => (await fetch(`${API}${p}`, { headers: admin })).json();
+
+let agent: ChildProcess | null = null;
+async function startAgent(dataDir: string, apiBase = API) {
+  agent = spawn("pnpm", ["--filter", "@mercanta/pos", "exec", "tsx", "src/server.ts"], {
+    cwd: ROOT,
+    env: { ...process.env, DATA_DIR: dataDir, PORT: "4101", API_BASE: apiBase, TILL_ID: TILL, TILL_TOKEN: "dev-till-token-1", SYNC_INTERVAL_MS: "500", UI_DIR: join(ROOT, "apps/pos/dist-ui") },
+    stdio: "ignore",
+    detached: true,
+  });
+  for (let i = 0; i < 100; i++) {
+    try { if ((await fetch(`${AGENT}/api/state`)).ok) return; } catch { /* not up yet */ }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error("till agent did not start");
+}
+async function stopAgent() {
+  if (agent?.pid) { try { process.kill(-agent.pid, "SIGKILL"); } catch { /* already gone */ } }
+  agent = null;
+  await new Promise((r) => setTimeout(r, 500));
+}
+test.afterEach(stopAgent);
+
+test("offline cash sale survives network loss and terminal restart, syncs once, shows in back office", async ({ page }) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "till-e2e-"));
+  await startAgent(dataDir);
+  await page.goto(`${AGENT}/`);
+
+  // Cold till syncs the catalogue, then selling is allowed.
+  await expect(page.getByTestId("net")).toHaveText("Online", { timeout: 15_000 });
+  await expect(page.getByTestId("blocked")).toHaveCount(0);
+
+  // Cut the network, then sell: scan rice once and soda twice.
+  await fetch(`${AGENT}/sim/network`, { method: "POST", body: JSON.stringify({ online: false }) });
+  await page.getByTestId("scan").fill(RICE);
+  await page.getByTestId("add").click();
+  await page.getByTestId("scan").fill(SODA);
+  await page.getByTestId("add").click();
+  await page.getByTestId("scan").fill(SODA);
+  await page.getByTestId("add").click();
+  await expect(page.getByTestId("total")).toContainText("7,700");
+  await page.getByTestId("tendered").fill("10000");
+  await page.getByTestId("pay-cash").click();
+  await expect(page.getByTestId("done")).toBeVisible();
+  await expect(page.getByTestId("change")).toHaveText("2,300");
+  await expect(page.getByTestId("done")).toContainText("Not a fiscal receipt yet");
+
+  // Receipt was printed through the simulator and the sale is queued locally.
+  const printer = await (await fetch(`${AGENT}/sim/printer`)).json();
+  expect(printer.jobs).toHaveLength(1);
+  expect(printer.jobs[0].lines.join("\n")).toContain("Rice 5kg");
+  expect(printer.jobs[0].lines.join("\n")).toContain("NOT A FISCAL RECEIPT");
+  expect(printer.drawerKicks).toBe(1);
+  await expect(page.getByTestId("pending")).toContainText("1");
+  expect(await adminGet("/admin/sales")).toHaveLength(0); // central system has not seen it
+
+  // Terminal restarts while still unable to reach the server: the sale must still be there.
+  await stopAgent();
+  await startAgent(dataDir, "http://localhost:9/api/v1");
+  await page.reload();
+  await expect(page.getByTestId("pending")).toContainText("1");
+  await expect(page.getByTestId("recent")).toContainText("-000001");
+
+  // Connectivity returns (agent restarted against the real API): sync delivers exactly once.
+  await stopAgent();
+  await startAgent(dataDir);
+  await page.reload();
+  await expect(page.getByTestId("pending")).toContainText("0", { timeout: 15_000 });
+  await page.getByTestId("sync-now").click(); // extra sync attempts must not duplicate
+  await page.getByTestId("sync-now").click();
+
+  const sales = await adminGet("/admin/sales");
+  expect(sales).toHaveLength(1);
+  const detail = await adminGet(`/admin/sales/${sales[0].id}`);
+  expect(detail.total).toBe("7700.0000");
+  expect(detail.movements).toHaveLength(2);
+
+  // Back office shows the sale and the stock ledger movement.
+  await page.goto(`http://localhost:3101/`);
+  await expect(page.getByTestId("sales")).toContainText("-000001");
+  await page.getByRole("link", { name: /-000001/ }).click();
+  await expect(page.getByTestId("lines")).toContainText("Rice 5kg");
+  await expect(page.getByTestId("movements")).toContainText("-1");
+  await expect(page.getByTestId("movements")).toContainText("-2");
+  await expect(page.getByTestId("fiscal")).toContainText("not submitted");
+  await page.goto(`http://localhost:3101/stock`);
+  const rice = page.getByTestId("balances").getByRole("row", { name: /RICE-5KG/ });
+  await expect(rice).toContainText("119"); // 120 opening - 1
+});

@@ -1,0 +1,13 @@
+# Development services. The store server install adds api, backoffice, keycloak and (later) vsdc.
+services:
+  postgres:
+    image: postgres:16
+    environment: { POSTGRES_USER: mercanta, POSTGRES_PASSWORD: mercanta, POSTGRES_DB: mercanta }
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+  redis:
+    image: redis:7
+    command: ["redis-server", "--appendonly", "yes"]
+    ports: ["6379:6379"]
+    volumes: ["redisdata:/data"]
+volumes: { pgdata: {}, redisdata: {} }

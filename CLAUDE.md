@@ -1,31 +1,32 @@
 # CLAUDE.md: Mercanta
 
-On-premises, offline-first supermarket OS for Rwanda. Read `docs/00-concept.md` (source of truth), then `docs/PROGRESS.md` (current state).
+On-premises, offline-first supermarket OS for Rwanda. Source of truth: `docs/00-concept.md`. Resume from `docs/PROGRESS.md`. Design set: `docs/01-frd.md`, `02-schema-spec.md`, `api/openapi.yaml`, `03-ux-spec.md`, `04-technical-blueprint.md`, ADRs in `docs/architecture/adr/`, fiscal facts and gaps in `docs/requirements/fiscal-open-questions.md`.
 
 ## Status
-Design phase complete in draft; **no application code yet**. Next: Slice 0/1 (see `docs/04-technical-blueprint.md` §9) after the user approves the design documents.
+Slice 0 (foundation) and Slice 1 (offline cash sale end to end) are built and tested. Next: Slice 2 (ledger/posting engine + stock reservation, see PROGRESS.md).
 
-## Commands
-None yet. When Slice 0 lands, document here: `pnpm install`, `pnpm build`, `pnpm test`, `pnpm lint`, `docker compose up`, `pnpm db:migrate`, `pnpm seed`, `pnpm test:e2e`, `tools/backup-restore-drill.sh`.
+## Commands (repo root)
+- `pnpm install`; `pnpm build`; `pnpm typecheck`; `pnpm test`; `pnpm test:e2e`
+- DB: local PostgreSQL 16 (dev `mercanta`, tests `mercanta_test`, e2e `mercanta_e2e`; user/password `mercanta`). Start with `pg_ctlcluster 16 main start` in the cloud VM, or `docker compose -f docker/docker-compose.yml up -d`.
+- `pnpm db:migrate` (prisma migrate deploy), `pnpm seed`, `pnpm --filter @mercanta/api dev`, `pnpm --filter @mercanta/pos agent`, `pnpm --filter @mercanta/backoffice dev`
+- Benchmarks: `node --no-warnings tools/bench/storage-sqlite.mjs`, `node tools/bench/storage-idb.mjs`
 
-## Architecture summary
-- pnpm + Turborepo monorepo: `apps/{api,backoffice,pos,kitchen}`, `packages/{domain,contracts,hardware,fiscal,payments,ui,config}`, `tools/`, `docker/`.
-- NestJS + Prisma + PostgreSQL (raw SQL migrations for triggers/constraints), Redis + BullMQ with transactional outbox, Keycloak for back office, Tauri 2 + React + native SQLite for the Windows till.
-- ADRs in `docs/architecture/adr/` (001-013). ADR 003 (POS storage) is Proposed until the benchmark is run.
+## Layout
+`apps/api` NestJS + Prisma (migrations in `apps/api/prisma/migrations`, hand-written SQL for triggers/views) · `apps/pos` till agent (`src/agent.ts`, `store.ts`, `server.ts`) + React UI (`src/ui`) · `apps/backoffice` Next.js (read-only Slice 1 pages) · `packages/domain` pure logic (money, pricing, windows, ids) · `packages/contracts` zod event schemas · `packages/hardware` printer interface + ESC/POS simulator · `tools/e2e` Playwright · `tools/bench`.
 
 ## Non-negotiable rules
-1. No floats for money or quantity: `decimal.js`, strings over the wire, NUMERIC in Postgres.
-2. Ledgers (stock, journal), sales, fiscal documents, audit log are append-only; corrections are reversals.
-3. Journal entries must balance (DB constraint + tests). Stock balances are derived from movements.
-4. Sync is idempotent, resumable, at-least-once with server dedup; key `tillId:seq`.
-5. A sale and its fiscal document are separate lifecycles; never display unacknowledged as fiscalized. Never claim RRA compliance.
-6. `packages/domain` has no framework imports; hardware, fiscal and payments sit behind interfaces with simulators.
-7. Nothing hardcoded for currency, language or tax; i18n keys in en/rw/fr.
-8. Every operational table has tenant_id, company_id, branch_id, location_id; every table registers a data exporter.
-9. Tills never depend on Keycloak or the central server to complete a cash sale within the windows.
+1. No floats for money/quantity: `decimal.js` strings; NUMERIC in Postgres.
+2. Ledgers, sales, audit are append-only (DB triggers). Corrections are reversals.
+3. Stock balances are derived from `stock_movement`; journal entries must balance (journal arrives in Slice 2).
+4. Sync is idempotent and resumable; key `tillId:seq`; server cursor `ackedThroughSeq`; till resends anything above it.
+5. Never present an unacknowledged fiscal document as fiscalized; never claim RRA compliance.
+6. `packages/domain` has no framework imports; devices sit behind interfaces with simulators.
+7. Sales stop when the operational window (72 h) or fiscal window (24 h) expires (owner decision).
+8. Nest DI uses explicit `@Inject(Token)` (tsx/esbuild do not emit decorator metadata).
+9. node:sqlite is loaded through `createRequire` (Vite strips the `node:` prefix).
 
-## Key facts from RRA material (see `docs/requirements/fiscal-open-questions.md`)
-24 h VSDC offline limit; no receipt without VSDC response; no goods receipt when stock is short; refund = cancellation referencing original. Unverified items are listed there.
+## Known gaps / placeholders
+Admin auth is a static API key (`x-api-key`, default `dev-admin-key`), a placeholder for Keycloak. Till auth is a device token; cashier PIN login (ADR 004) not built. Fiscal provider, journal, reservations, Tauri shell, real hardware drivers: not built. See PROGRESS.md.
 
 ## Conventions
-Small commits with meaningful messages; each slice ends with demo, tests, updated PROGRESS.md and CLAUDE.md; ask the owner before moving to the next slice.
+Small commits; each slice ends with demo, tests, PROGRESS.md + CLAUDE.md updates, and owner approval before the next slice. Commit trailers per session attribution.

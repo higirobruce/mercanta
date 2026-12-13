@@ -1,0 +1,18 @@
+import type { ReactNode } from "react";
+
+export const metadata = { title: "Mercanta Back Office" };
+
+export default function RootLayout({ children }: { children: ReactNode }) {
+  return (
+    <html lang="en">
+      <body style={{ fontFamily: "system-ui, sans-serif", margin: 0, color: "#1b1f24" }}>
+        <nav style={{ display: "flex", gap: 16, padding: "12px 20px", background: "#101828", color: "#fff" }}>
+          <strong>Mercanta</strong>
+          <a style={{ color: "#fff" }} href="/">Sales</a>
+          <a style={{ color: "#fff" }} href="/stock">Stock</a>
+        </nav>
+        <div style={{ padding: 20 }}>{children}</div>
+      </body>
+    </html>
+  );
+}
