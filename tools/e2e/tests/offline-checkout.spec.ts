@@ -21,10 +21,10 @@ const admin = { "x-api-key": "dev-admin-key" };
 const adminGet = async (p: string) => (await fetch(`${API}${p}`, { headers: admin })).json();
 
 let agent: ChildProcess | null = null;
-async function startAgent(dataDir: string, apiBase = API) {
+async function startAgent(dataDir: string, apiBase = API, till = { id: TILL, token: "dev-till-token-1" }) {
   agent = spawn("pnpm", ["--filter", "@mercanta/pos", "exec", "tsx", "src/server.ts"], {
     cwd: ROOT,
-    env: { ...process.env, DATA_DIR: dataDir, PORT: "4101", API_BASE: apiBase, TILL_ID: TILL, TILL_TOKEN: "dev-till-token-1", SYNC_INTERVAL_MS: "500", UI_DIR: join(ROOT, "apps/pos/dist-ui") },
+    env: { ...process.env, DATA_DIR: dataDir, PORT: "4101", API_BASE: apiBase, TILL_ID: till.id, TILL_TOKEN: till.token, SYNC_INTERVAL_MS: "500", UI_DIR: join(ROOT, "apps/pos/dist-ui") },
     stdio: "ignore",
     detached: true,
   });
@@ -106,4 +106,45 @@ test("offline cash sale survives network loss and terminal restart, syncs once, 
   await page.goto(`http://localhost:3101/stock`);
   const rice = page.getByTestId("balances").getByRole("row", { name: /RICE-5KG/ });
   await expect(rice).toContainText("119"); // 120 opening - 1
+
+  // Refund one rice through the till UI (online now): stock comes back, ledger stays balanced, back office shows the cancellation.
+  await page.goto(`${AGENT}/`);
+  await expect(page.getByTestId("net")).toHaveText("Online", { timeout: 15_000 });
+  await page.getByTestId("refund-1").click();
+  await page.getByTestId("refund-qty-1").fill("1");
+  await page.getByTestId("do-refund").click();
+  await expect(page.getByTestId("refund-done")).toContainText("6,500");
+  const lastPrint = (await (await fetch(`${AGENT}/sim/printer`)).json()).jobs.at(-1).lines.join("\n");
+  expect(lastPrint).toContain("REFUND of receipt");
+  await expect.poll(async () => (await adminGet(`/admin/sales/${sales[0].id}`)).refunds.length, { timeout: 15_000 }).toBe(1);
+  const after = await adminGet(`/admin/sales/${sales[0].id}`);
+  expect(after.journal.map((j: { postingType: string }) => j.postingType)).toEqual(["sale", "refund"]);
+  await page.goto(`http://localhost:3101/sales/${sales[0].id}`);
+  await expect(page.getByTestId("refunds")).toContainText("6,500");
+  await page.goto(`http://localhost:3101/ledger`);
+  await expect(page.getByTestId("balanced")).toContainText("balanced");
+  await page.goto(`http://localhost:3101/stock`);
+  await expect(page.getByTestId("balances").getByRole("row", { name: /RICE-5KG/ })).toContainText("120");
+});
+
+test("the last unit is sold once; the second attempt is refused with a clear message and nothing is committed", async ({ page }) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "till-e2e-"));
+  await startAgent(dataDir, API, { id: "01900000-0000-7000-8000-0000000000a2", token: "dev-till-token-2" }); // till 2: its own idempotency keys
+  await page.goto(`${AGENT}/`);
+  await expect(page.getByTestId("net")).toHaveText("Online", { timeout: 15_000 });
+  const LAST = ean13("299" + String(0x101 + 17).padStart(9, "0")); // 18th demo product: LAST-ONE
+  for (const attempt of [1, 2]) {
+    await page.getByTestId("scan").fill(LAST);
+    await page.getByTestId("add").click();
+    await page.getByTestId("tendered").fill("1000");
+    await page.getByTestId("pay-cash").click();
+    if (attempt === 1) {
+      await expect(page.getByTestId("done")).toBeVisible();
+      await page.getByRole("button", { name: "New sale" }).click();
+    } else {
+      await expect(page.getByTestId("msg")).toContainText("Not enough stock");
+      await expect(page.getByTestId("msg")).toContainText("available 0");
+    }
+  }
+  await expect.poll(async () => (await adminGet("/admin/sales")).length, { timeout: 15_000 }).toBe(2); // rice sale from the first test + this one
 });

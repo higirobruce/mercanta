@@ -14,7 +14,8 @@ interface Item { productId: string; sku: string; name: string; unit: string; tax
 interface CartLine { item: Item; code: string; qty: string }
 interface WinStatus { state: "ok" | "warn" | "critical" | "expired"; remainingMs: number }
 interface State { online: boolean; lastError: string | null; pending: number; operationalWindow: WinStatus; fiscalWindow: WinStatus; canSell: { blocked: boolean; reason?: string }; catalogueSize: number }
-interface Recent { seq: number; receiptNo: string; total: string; occurredAt: string; lines: number }
+interface Recent { seq: number; kind: "sale" | "refund"; receiptNo: string; total: string; occurredAt: string; lines: number }
+interface Refundable { seq: number; receiptNo: string; lines: Array<{ lineNo: number; name: string; unit: string; sold: string; remaining: string; unitPrice: string }> }
 
 const money = (v: string | Decimal) => new Decimal(v).toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 const hours = (ms: number) => `${Math.floor(ms / 3_600_000)}h ${String(Math.floor((ms % 3_600_000) / 60_000)).padStart(2, "0")}m`;
@@ -29,6 +30,9 @@ export function App() {
   const [done, setDone] = useState<{ receiptNo: string; total: string; change: string; printed: boolean } | null>(null);
   const [recent, setRecent] = useState<Recent[]>([]);
   const input = useRef<HTMLInputElement>(null);
+  const [refundSale, setRefundSale] = useState<Refundable | null>(null);
+  const [refundQty, setRefundQty] = useState<Record<number, string>>({});
+  const [refundDone, setRefundDone] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try { setState(await api("/api/state")); setRecent(await api("/api/sales")); } catch { setState(null); }
@@ -59,6 +63,27 @@ export function App() {
       const r = await api("/api/sale", { method: "POST", body: JSON.stringify({ lines: cart.map((l) => ({ barcode: l.code, quantity: l.qty })), tendered: amount }) });
       setDone({ receiptNo: r.receiptNo, total: r.total, change: r.change, printed: r.printed });
       setCart([]); setTendered("");
+      void refresh();
+    } catch (e: any) {
+      if (e.items) setMsg({ kind: "err", text: `${t(lang, e.code)}: ${e.items.map((i: any) => `${i.name} (${t(lang, "available")} ${Number(i.available)}, ${Number(i.requested)})`).join("; ")}` });
+      else setMsg({ kind: "err", text: e.reason ? t(lang, e.reason) : e.message });
+    }
+  }
+
+  async function openRefund(seq: number) {
+    setRefundDone(null);
+    setRefundQty({});
+    setRefundSale(await api(`/api/refundable/${seq}`));
+  }
+  async function doRefund() {
+    if (!refundSale) return;
+    const lines = Object.entries(refundQty).filter(([, q]) => q && new Decimal(q).gt(0)).map(([lineNo, quantity]) => ({ lineNo: Number(lineNo), quantity }));
+    if (lines.length === 0) return;
+    try {
+      const r = await api("/api/refund", { method: "POST", body: JSON.stringify({ seq: refundSale.seq, lines }) });
+      setRefundDone(`${t(lang, "refundDone")}: ${r.receiptNo} · ${t(lang, "refundTotal")} ${money(r.total)} RWF`);
+      setRefundSale(await api(`/api/refundable/${refundSale.seq}`));
+      setRefundQty({});
       void refresh();
     } catch (e: any) {
       setMsg({ kind: "err", text: e.reason ? t(lang, e.reason) : e.message });
@@ -133,11 +158,31 @@ export function App() {
         </aside>
       </main>
 
+      {refundSale && (
+        <section className="refund" data-testid="refund-panel">
+          <h4>{t(lang, "refundTitle")} · {refundSale.receiptNo} <button onClick={() => setRefundSale(null)}>{t(lang, "close")}</button></h4>
+          <table>
+            <tbody>
+              {refundSale.lines.map((l) => (
+                <tr key={l.lineNo}>
+                  <td>{l.name}</td>
+                  <td>{Number(l.sold)} {t(lang, "sold")}, {Number(l.remaining)} {t(lang, "left")}</td>
+                  <td><input className="qty" aria-label={`refund quantity line ${l.lineNo}`} data-testid={`refund-qty-${l.lineNo}`} inputMode="decimal" value={refundQty[l.lineNo] ?? ""} disabled={new Decimal(l.remaining).lte(0)}
+                    onChange={(e) => /^\d*\.?\d*$/.test(e.target.value) && setRefundQty({ ...refundQty, [l.lineNo]: e.target.value })} /></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <button className="primary" onClick={() => void doRefund()} data-testid="do-refund">{t(lang, "doRefund")}</button>
+          {refundDone && <p data-testid="refund-done">{refundDone}</p>}
+        </section>
+      )}
+
       <section className="recent">
         <h4>{t(lang, "recent")}</h4>
         <ul data-testid="recent">
           {recent.slice(0, 5).map((r) => (
-            <li key={r.seq}>{r.receiptNo} · {money(r.total)} RWF <button onClick={() => void api(`/api/reprint/${r.seq}`, { method: "POST" })}>{t(lang, "reprint")}</button></li>
+            <li key={r.seq}>{r.kind === "refund" ? `${t(lang, "refund")} ` : ""}{r.receiptNo} · {money(r.total)} RWF <button onClick={() => void api(`/api/reprint/${r.seq}`, { method: "POST" })}>{t(lang, "reprint")}</button>{r.kind === "sale" && <button data-testid={`refund-${r.seq}`} disabled={blocked} onClick={() => void openRefund(r.seq)}>{t(lang, "refund")}</button>}</li>
           ))}
         </ul>
       </section>

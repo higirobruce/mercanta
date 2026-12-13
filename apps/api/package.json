@@ -20,6 +20,8 @@
     "@nestjs/core": "^10.4.0",
     "@nestjs/platform-express": "^10.4.0",
     "@prisma/client": "^6.19.0",
+    "bullmq": "^6.7.14",
+    "ioredis": "^6.1.1",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1"
   },

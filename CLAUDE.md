@@ -3,7 +3,7 @@
 On-premises, offline-first supermarket OS for Rwanda. Source of truth: `docs/00-concept.md`. Resume from `docs/PROGRESS.md`. Design set: `docs/01-frd.md`, `02-schema-spec.md`, `api/openapi.yaml`, `03-ux-spec.md`, `04-technical-blueprint.md`, ADRs in `docs/architecture/adr/`, fiscal facts and gaps in `docs/requirements/fiscal-open-questions.md`.
 
 ## Status
-Slice 0 (foundation) and Slice 1 (offline cash sale end to end) are built and tested. Next: Slice 2 (ledger/posting engine + stock reservation, see PROGRESS.md).
+Slices 0-2 are built and tested (foundation; offline cash sale; ledger/posting engine, refunds, stock reservation, outbox relay). Next: Slice 3 (fiscal adapter + mock, PIN auth; see PROGRESS.md).
 
 ## Commands (repo root)
 - `pnpm install`; `pnpm build`; `pnpm typecheck`; `pnpm test`; `pnpm test:e2e`
@@ -17,7 +17,7 @@ Slice 0 (foundation) and Slice 1 (offline cash sale end to end) are built and te
 ## Non-negotiable rules
 1. No floats for money/quantity: `decimal.js` strings; NUMERIC in Postgres.
 2. Ledgers, sales, audit are append-only (DB triggers). Corrections are reversals.
-3. Stock balances are derived from `stock_movement`; journal entries must balance (journal arrives in Slice 2).
+3. Stock balances are derived from `stock_movement`; journal entries must balance (`journal_line` balance is a deferred DB constraint).
 4. Sync is idempotent and resumable; key `tillId:seq`; server cursor `ackedThroughSeq`; till resends anything above it.
 5. Never present an unacknowledged fiscal document as fiscalized; never claim RRA compliance.
 6. `packages/domain` has no framework imports; devices sit behind interfaces with simulators.
@@ -26,7 +26,7 @@ Slice 0 (foundation) and Slice 1 (offline cash sale end to end) are built and te
 9. node:sqlite is loaded through `createRequire` (Vite strips the `node:` prefix).
 
 ## Known gaps / placeholders
-Admin auth is a static API key (`x-api-key`, default `dev-admin-key`), a placeholder for Keycloak. Till auth is a device token; cashier PIN login (ADR 004) not built. Fiscal provider, journal, reservations, Tauri shell, real hardware drivers: not built. See PROGRESS.md.
+Admin auth is a static API key (`x-api-key`, default `dev-admin-key`), a placeholder for Keycloak. Till auth is a device token; cashier PIN login (ADR 004) not built. Fiscal provider, Tauri shell, real hardware drivers, voids, BullMQ consumers: not built. Outbox relay runs only if `REDIS_URL` is set; API tests need Redis on 6379 (`redis-server --daemonize yes`). See PROGRESS.md.
 
 ## Conventions
 Small commits; each slice ends with demo, tests, PROGRESS.md + CLAUDE.md updates, and owner approval before the next slice. Commit trailers per session attribution.
