@@ -1,0 +1,298 @@
+openapi: 3.0.3
+info:
+  title: Mercanta API
+  version: 0.1.0-draft
+  description: |
+    Draft contract. Money and quantities are decimal strings, never JSON numbers.
+    Timestamps are RFC 3339 UTC. Till endpoints authenticate with a device token; back-office endpoints with Keycloak OIDC bearer tokens.
+    Errors use RFC 7807 problem+json with a stable `code`.
+servers:
+  - url: http://localhost:3000/api/v1
+tags:
+  - name: sync
+  - name: catalogue
+  - name: sales
+  - name: inventory
+  - name: purchasing
+  - name: payments
+  - name: fiscal
+  - name: finance
+  - name: production
+  - name: platform
+security:
+  - oidc: []
+paths:
+  /sync/terminals/{tillId}/catalogue:
+    get:
+      tags: [sync]
+      summary: Catalogue, prices, tax, cashier bundle delta since a cursor
+      security: [{deviceToken: []}]
+      parameters:
+        - {name: tillId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: since, in: query, schema: {type: string}, description: opaque cursor}
+      responses:
+        '200': {description: Delta, content: {application/json: {schema: {$ref: '#/components/schemas/CatalogueDelta'}}}}
+  /sync/terminals/{tillId}/events:
+    post:
+      tags: [sync]
+      summary: Submit a batch of till events (idempotent, resumable)
+      description: Each event is accepted at most once by `idempotencyKey`. Response lists per-event outcome and the highest contiguous acknowledged `seq`; the till resumes from there.
+      security: [{deviceToken: []}]
+      parameters:
+        - {name: tillId, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/EventBatch'}}}
+      responses:
+        '200': {description: Per-event results, content: {application/json: {schema: {$ref: '#/components/schemas/EventBatchResult'}}}}
+        '401': {$ref: '#/components/responses/Problem'}
+  /sync/terminals/{tillId}/status:
+    get:
+      tags: [sync]
+      summary: Last acknowledged seq, server time, licence and window settings
+      security: [{deviceToken: []}]
+      parameters:
+        - {name: tillId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200': {description: Status, content: {application/json: {schema: {$ref: '#/components/schemas/TerminalStatus'}}}}
+  /stock/reservations:
+    post:
+      tags: [inventory]
+      summary: Reserve stock at the store authority before a sale (ADR 012)
+      security: [{deviceToken: []}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/ReservationRequest'}}}
+      responses:
+        '201': {description: Reserved}
+        '409': {description: Insufficient stock, content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+  /products:
+    get:
+      tags: [catalogue]
+      summary: List products
+      parameters:
+        - {name: q, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, default: 50, maximum: 200}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: Page, content: {application/json: {schema: {$ref: '#/components/schemas/ProductPage'}}}}
+    post:
+      tags: [catalogue]
+      summary: Create product
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/ProductInput'}}}
+      responses:
+        '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Product'}}}}
+  /products/{id}:
+    get:
+      tags: [catalogue]
+      parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+      responses:
+        '200': {description: Product, content: {application/json: {schema: {$ref: '#/components/schemas/Product'}}}}
+  /sales:
+    get:
+      tags: [sales]
+      summary: List synced sales
+      parameters:
+        - {name: from, in: query, schema: {type: string, format: date-time}}
+        - {name: to, in: query, schema: {type: string, format: date-time}}
+        - {name: tillId, in: query, schema: {type: string, format: uuid}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: Page, content: {application/json: {schema: {$ref: '#/components/schemas/SalePage'}}}}
+  /sales/{id}:
+    get:
+      tags: [sales]
+      parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+      responses:
+        '200': {description: Sale with lines, payments, fiscal status and stock movements, content: {application/json: {schema: {$ref: '#/components/schemas/Sale'}}}}
+  /stock/movements:
+    get:
+      tags: [inventory]
+      summary: Ledger movements
+      parameters:
+        - {name: productId, in: query, schema: {type: string, format: uuid}}
+        - {name: sourceId, in: query, schema: {type: string, format: uuid}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: Page, content: {application/json: {schema: {$ref: '#/components/schemas/MovementPage'}}}}
+  /stock/balances:
+    get:
+      tags: [inventory]
+      parameters: [{name: locationId, in: query, schema: {type: string, format: uuid}}]
+      responses:
+        '200': {description: Derived balances, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/StockBalance'}}}}}
+  /stock/adjustments:
+    post:
+      tags: [inventory]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/AdjustmentInput'}}}
+      responses:
+        '201': {description: Posted as movements}
+  /purchase-orders:
+    post:
+      tags: [purchasing]
+      requestBody: {required: true, content: {application/json: {schema: {type: object}}}}
+      responses: {'201': {description: Created}}
+  /purchase-orders/{id}/receipts:
+    post:
+      tags: [purchasing]
+      summary: Goods receipt against a PO
+      parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object}}}}
+      responses: {'201': {description: Posted}}
+  /payment-intents:
+    post:
+      tags: [payments]
+      summary: Initiate mobile money or card payment (simulators in dev)
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/PaymentIntentInput'}}}
+      responses:
+        '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/PaymentIntent'}}}}
+  /payment-intents/{id}:
+    get:
+      tags: [payments]
+      parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+      responses: {'200': {description: Intent, content: {application/json: {schema: {$ref: '#/components/schemas/PaymentIntent'}}}}}
+  /payments/callbacks/{provider}:
+    post:
+      tags: [payments]
+      summary: Provider callback (signature verified, idempotent by provider reference)
+      security: []
+      parameters: [{name: provider, in: path, required: true, schema: {type: string, enum: [mtn-momo, airtel-money, card-terminal]}}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object}}}}
+      responses: {'200': {description: Accepted}}
+  /fiscal/documents:
+    get:
+      tags: [fiscal]
+      parameters: [{name: status, in: query, schema: {type: string, enum: [pending, submitted, acknowledged, rejected, reconciliation_required]}}]
+      responses: {'200': {description: Page, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/FiscalDocument'}}}}}}
+  /fiscal/documents/{id}/retry:
+    post:
+      tags: [fiscal]
+      parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+      responses: {'202': {description: Re-queued}}
+  /journal-entries:
+    get:
+      tags: [finance]
+      responses: {'200': {description: Page, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/JournalEntry'}}}}}}
+  /recipes:
+    post:
+      tags: [production]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/RecipeInput'}}}}
+      responses: {'201': {description: Created}}
+  /recipes/{id}/cost:
+    get:
+      tags: [production]
+      summary: True cost per portion with sub-recipe roll-up
+      parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+      responses: {'200': {description: Cost breakdown, content: {application/json: {schema: {type: object}}}}}
+  /production-orders:
+    post:
+      tags: [production]
+      requestBody: {required: true, content: {application/json: {schema: {type: object}}}}
+      responses: {'201': {description: Created}}
+  /production-orders/{id}/complete:
+    post:
+      tags: [production]
+      summary: Consume ingredients (FEFO or explicit lots) and create finished batch
+      parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+      responses: {'200': {description: Completed}}
+  /traceability/lots/{batchId}:
+    get:
+      tags: [production]
+      summary: Forward and backward trace for a lot
+      parameters: [{name: batchId, in: path, required: true, schema: {type: string, format: uuid}}]
+      responses: {'200': {description: Trace}}
+  /exports:
+    post:
+      tags: [platform]
+      summary: Start full company export (CSV + JSON zip)
+      responses: {'202': {description: Accepted}}
+  /license:
+    get:
+      tags: [platform]
+      responses: {'200': {description: Effective edition and flags}}
+components:
+  securitySchemes:
+    oidc: {type: openIdConnect, openIdConnectUrl: http://localhost:8080/realms/mercanta/.well-known/openid-configuration}
+    deviceToken: {type: http, scheme: bearer}
+  responses:
+    Problem: {description: Error, content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}}
+  schemas:
+    Decimal: {type: string, pattern: '^-?\d+(\.\d+)?$', example: '1500.0000'}
+    Problem:
+      type: object
+      required: [type, title, status, code]
+      properties: {type: {type: string}, title: {type: string}, status: {type: integer}, code: {type: string, example: INSUFFICIENT_STOCK}, detail: {type: string}}
+    SaleEvent:
+      type: object
+      required: [eventType, idempotencyKey, seq, occurredAt, payload]
+      properties:
+        eventType: {type: string, enum: [sale.completed, sale.refunded, till.session_opened, till.session_closed, cash.moved]}
+        idempotencyKey: {type: string, description: "terminalId:seq"}
+        seq: {type: integer, format: int64}
+        eventId: {type: string, format: uuid, description: UUIDv7}
+        occurredAt: {type: string, format: date-time}
+        cashierBundleVersion: {type: integer}
+        payload: {type: object}
+    EventBatch:
+      type: object
+      required: [events]
+      properties: {events: {type: array, maxItems: 200, items: {$ref: '#/components/schemas/SaleEvent'}}}
+    EventResult:
+      type: object
+      properties:
+        idempotencyKey: {type: string}
+        outcome: {type: string, enum: [accepted, duplicate, rejected]}
+        flags: {type: array, items: {type: string, enum: [OVERSOLD, REVOKED_CREDENTIAL, PRICE_STALE]}}
+        error: {$ref: '#/components/schemas/Problem'}
+    EventBatchResult:
+      type: object
+      properties:
+        results: {type: array, items: {$ref: '#/components/schemas/EventResult'}}
+        ackedThroughSeq: {type: integer, format: int64}
+    TerminalStatus:
+      type: object
+      properties: {ackedThroughSeq: {type: integer}, serverTime: {type: string, format: date-time}, operationalWindowHours: {type: integer}, fiscalWindowHours: {type: integer}, licenseValid: {type: boolean}}
+    CatalogueDelta:
+      type: object
+      properties: {cursor: {type: string}, products: {type: array, items: {$ref: '#/components/schemas/Product'}}, barcodes: {type: array, items: {type: object}}, prices: {type: array, items: {type: object}}, cashierBundle: {type: object}, deletedIds: {type: array, items: {type: string}}}
+    ReservationRequest:
+      type: object
+      properties: {tillId: {type: string, format: uuid}, items: {type: array, items: {type: object, properties: {productId: {type: string}, quantity: {$ref: '#/components/schemas/Decimal'}}}}}
+    Product:
+      type: object
+      properties: {id: {type: string, format: uuid}, sku: {type: string}, names: {type: object, additionalProperties: {type: string}}, baseUnit: {type: string}, taxCategory: {type: string}, price: {$ref: '#/components/schemas/Decimal'}, barcodes: {type: array, items: {type: string}}}
+    ProductInput:
+      type: object
+      required: [sku, names, baseUnit, taxCategory]
+      properties: {sku: {type: string}, names: {type: object}, baseUnit: {type: string}, taxCategory: {type: string}, trackBatch: {type: boolean}, trackExpiry: {type: boolean}}
+    ProductPage: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Product'}}, nextCursor: {type: string, nullable: true}}}
+    Sale:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        tillId: {type: string}
+        occurredAt: {type: string, format: date-time}
+        total: {$ref: '#/components/schemas/Decimal'}
+        taxTotal: {$ref: '#/components/schemas/Decimal'}
+        lines: {type: array, items: {type: object}}
+        payments: {type: array, items: {type: object}}
+        fiscalStatus: {type: string}
+        movements: {type: array, items: {$ref: '#/components/schemas/Movement'}}
+    SalePage: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Sale'}}, nextCursor: {type: string, nullable: true}}}
+    Movement:
+      type: object
+      properties: {id: {type: string}, productId: {type: string}, locationId: {type: string}, quantity: {$ref: '#/components/schemas/Decimal'}, type: {type: string}, sourceType: {type: string}, sourceId: {type: string}, occurredAt: {type: string, format: date-time}}
+    MovementPage: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Movement'}}, nextCursor: {type: string, nullable: true}}}
+    StockBalance: {type: object, properties: {productId: {type: string}, locationId: {type: string}, batchId: {type: string, nullable: true}, quantity: {$ref: '#/components/schemas/Decimal'}}}
+    AdjustmentInput: {type: object, required: [productId, locationId, quantity, reason], properties: {productId: {type: string}, locationId: {type: string}, quantity: {$ref: '#/components/schemas/Decimal'}, reason: {type: string}, batchId: {type: string}}}
+    PaymentIntentInput: {type: object, required: [provider, amount, currency], properties: {provider: {type: string, enum: [mtn-momo, airtel-money, card-terminal]}, amount: {$ref: '#/components/schemas/Decimal'}, currency: {type: string}, msisdn: {type: string}, saleId: {type: string}}}
+    PaymentIntent: {type: object, properties: {id: {type: string}, status: {type: string, enum: [initiated, pending, authorized, settled, failed, reversed, pending_reconcile]}, reference: {type: string}, expiresAt: {type: string, format: date-time}}}
+    FiscalDocument: {type: object, properties: {id: {type: string}, saleId: {type: string}, receiptLabel: {type: string, enum: [NS, NR, CS, CR, TS, TR, PS]}, status: {type: string}, receiptNo: {type: string, nullable: true}, attempts: {type: integer}}}
+    JournalEntry: {type: object, properties: {id: {type: string}, postingType: {type: string}, postedAt: {type: string, format: date-time}, lines: {type: array, items: {type: object, properties: {account: {type: string}, debit: {$ref: '#/components/schemas/Decimal'}, credit: {$ref: '#/components/schemas/Decimal'}}}}}}
+    RecipeInput: {type: object, required: [outputProductId, lines], properties: {outputProductId: {type: string}, yieldPct: {$ref: '#/components/schemas/Decimal'}, lines: {type: array, items: {type: object, properties: {ingredientProductId: {type: string}, subRecipeId: {type: string}, quantity: {$ref: '#/components/schemas/Decimal'}, unit: {type: string}, trimFactor: {$ref: '#/components/schemas/Decimal'}, wasteFactor: {$ref: '#/components/schemas/Decimal'}}}}}}
