@@ -78,6 +78,8 @@ model Product {
   unitPrice   Decimal     @map("unit_price") @db.Decimal(18, 4)
   unitCost    Decimal     @default(0) @map("unit_cost") @db.Decimal(18, 4)
   isStocked   Boolean     @default(true) @map("is_stocked")
+  /// Batch/lot and expiry tracking: sales consume earliest-expiry batches first (FEFO).
+  trackExpiry Boolean     @default(false) @map("track_expiry")
   updatedAt   DateTime    @default(now()) @map("updated_at") @db.Timestamptz
   tax         TaxCategory @relation(fields: [taxCode], references: [code])
   barcodes    Barcode[]
@@ -161,6 +163,7 @@ model StockMovement {
   quantity       Decimal  @db.Decimal(18, 6)
   unit           String
   unitCost       Decimal  @default(0) @map("unit_cost") @db.Decimal(18, 4)
+  batchId        String?  @map("batch_id") @db.Uuid
   movementType   String   @map("movement_type")
   sourceType     String   @map("source_type")
   sourceId       String   @map("source_id") @db.Uuid
@@ -368,4 +371,100 @@ model TillCashMovement {
   idempotencyKey String @unique @map("idempotency_key")
   @@index([sessionId])
   @@map("till_cash_movement")
+}
+
+model Supplier {
+  id        String   @id @db.Uuid
+  tenantId  String   @map("tenant_id") @db.Uuid
+  companyId String   @map("company_id") @db.Uuid
+  name      String
+  tin       String?
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  @@unique([companyId, name])
+  @@map("supplier")
+}
+
+/// A lot of a product. Immutable: expiry is a fact of the lot.
+model Batch {
+  id         String    @id @db.Uuid
+  tenantId   String    @map("tenant_id") @db.Uuid
+  companyId  String    @map("company_id") @db.Uuid
+  productId  String    @map("product_id") @db.Uuid
+  lotCode    String    @map("lot_code")
+  expiryDate DateTime? @map("expiry_date") @db.Date
+  receivedAt DateTime  @map("received_at") @db.Timestamptz
+  supplierId String?   @map("supplier_id") @db.Uuid
+  @@unique([productId, lotCode])
+  @@map("batch")
+}
+
+model GoodsReceipt {
+  id             String   @id @db.Uuid
+  tenantId       String   @map("tenant_id") @db.Uuid
+  companyId      String   @map("company_id") @db.Uuid
+  branchId       String   @map("branch_id") @db.Uuid
+  locationId     String   @map("location_id") @db.Uuid
+  supplierId     String?  @map("supplier_id") @db.Uuid
+  reference      String
+  receivedAt     DateTime @map("received_at") @db.Timestamptz
+  createdBy      String   @map("created_by")
+  total          Decimal  @db.Decimal(18, 4)
+  idempotencyKey String   @unique @map("idempotency_key")
+  lines          GoodsReceiptLine[]
+  @@map("goods_receipt")
+}
+
+model GoodsReceiptLine {
+  id        String  @id @db.Uuid
+  receiptId String  @map("receipt_id") @db.Uuid
+  lineNo    Int     @map("line_no")
+  productId String  @map("product_id") @db.Uuid
+  batchId   String? @map("batch_id") @db.Uuid
+  quantity  Decimal @db.Decimal(18, 6)
+  unitCost  Decimal @map("unit_cost") @db.Decimal(18, 4)
+  receipt   GoodsReceipt @relation(fields: [receiptId], references: [id])
+  @@unique([receiptId, lineNo])
+  @@map("goods_receipt_line")
+}
+
+/// A counted stock check. System quantity is read under the product lock at submission; variance becomes a stocktake movement + posting.
+model Stocktake {
+  id             String   @id @db.Uuid
+  tenantId       String   @map("tenant_id") @db.Uuid
+  companyId      String   @map("company_id") @db.Uuid
+  branchId       String   @map("branch_id") @db.Uuid
+  locationId     String   @map("location_id") @db.Uuid
+  note           String
+  countedAt      DateTime @map("counted_at") @db.Timestamptz
+  createdBy      String   @map("created_by")
+  idempotencyKey String   @unique @map("idempotency_key")
+  lines          StocktakeLine[]
+  @@map("stocktake")
+}
+
+model StocktakeLine {
+  id          String  @id @db.Uuid
+  stocktakeId String  @map("stocktake_id") @db.Uuid
+  productId   String  @map("product_id") @db.Uuid
+  batchId     String? @map("batch_id") @db.Uuid
+  systemQty   Decimal @map("system_qty") @db.Decimal(18, 6)
+  countedQty  Decimal @map("counted_qty") @db.Decimal(18, 6)
+  variance    Decimal @db.Decimal(18, 6)
+  unitCost    Decimal @map("unit_cost") @db.Decimal(18, 4)
+  stocktake   Stocktake @relation(fields: [stocktakeId], references: [id])
+  @@map("stocktake_line")
+}
+
+/// Who changed what (M01-R02). Append-only.
+model AuditEvent {
+  id         String   @id @db.Uuid
+  at         DateTime @default(now()) @db.Timestamptz
+  actor      String
+  action     String
+  entityType String   @map("entity_type")
+  entityId   String   @map("entity_id")
+  before     Json?
+  after      Json?
+  @@index([entityType, entityId])
+  @@map("audit_event")
 }

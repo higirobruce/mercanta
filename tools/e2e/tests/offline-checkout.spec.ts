@@ -148,6 +148,20 @@ test("offline cash sale survives network loss and terminal restart, syncs once, 
   await page.goto(`${AGENT}/`);
   await page.getByTestId("sync-now").click();
   await expect(page.getByTestId("fiscal-3")).toContainText("Fiscal #", { timeout: 15_000 });
+
+  // Inventory: receive goods through the API, see the receipt and a matching valuation in the back office, then change a price in the UI.
+  const riceId = (await adminGet("/admin/products")).find((p: { sku: string }) => p.sku === "RICE-5KG").id;
+  const grn = await fetch(`${API}/admin/goods-receipts`, { method: "POST", headers: { ...admin, "content-type": "application/json" }, body: JSON.stringify({ reference: "E2E-GRN-1", lines: [{ productId: riceId, quantity: "10", unitCost: "4600" }] }) });
+  expect(grn.status).toBe(201);
+  await page.goto(`http://localhost:3101/inventory`);
+  await expect(page.getByTestId("receipts")).toContainText("E2E-GRN-1");
+  await expect(page.getByTestId("valuation")).toContainText("matches");
+  await page.goto(`http://localhost:3101/products`);
+  await page.getByLabel("new price for RICE-5KG").fill("6600");
+  await page.getByRole("row", { name: /RICE-5KG/ }).getByRole("button", { name: "Save" }).click();
+  await expect(page.getByTestId("price-RICE-5KG")).toHaveText("6,600");
+  await page.goto(`http://localhost:3101/audit`);
+  await expect(page.getByTestId("audit")).toContainText("product.update");
 });
 
 test("the last unit is sold once; the second attempt is refused with a clear message and nothing is committed", async ({ page }) => {

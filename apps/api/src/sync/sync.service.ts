@@ -104,7 +104,7 @@ export class SyncService {
   private async acceptSale(tx: Prisma.TransactionClient, till: TillRow, ev: Extract<TillEvent, { eventType: "sale.completed" }>): Promise<string[]> {
     const p = ev.payload;
     const products = await tx.product.findMany({ where: { id: { in: p.lines.map((l) => l.productId) } } });
-    const info = new Map(products.map((x) => [x.id, { stocked: x.isStocked, cost: x.unitCost }]));
+    const info = new Map(products.map((x) => [x.id, { stocked: x.isStocked, cost: x.unitCost, track: x.trackExpiry }]));
     await tx.sale.create({
       data: {
         id: p.saleId, tenantId: till.tenantId, companyId: till.companyId, branchId: till.branchId, locationId: till.locationId,
@@ -124,14 +124,18 @@ export class SyncService {
       if (pi && !pi.stocked) continue;
       const unitCost = pi?.cost.toFixed(4) ?? "0.0000";
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${l.productId}))`;
-      await tx.stockMovement.create({
-        data: {
-          id: uuidv7(), tenantId: till.tenantId, companyId: till.companyId, branchId: till.branchId, locationId: till.locationId,
-          productId: l.productId, quantity: `-${l.quantity}`, unit: l.unit, unitCost, movementType: "sale", sourceType: "sale", sourceId: p.saleId,
-          idempotencyKey: `${ev.idempotencyKey}:${l.lineNo}`, occurredAt: new Date(ev.occurredAt),
-        },
-      });
-      costLines.push({ quantity: l.quantity, unitCost });
+      // Batch-tracked products are consumed earliest-expiry-first (FEFO, M06-R03); anything beyond the batches on hand is an oversell with no batch.
+      const allocs = pi?.track ? await this.allocateFefo(tx, till.locationId, l.productId, l.quantity) : [{ batchId: null as string | null, quantity: l.quantity }];
+      for (const [i, a] of allocs.entries()) {
+        await tx.stockMovement.create({
+          data: {
+            id: uuidv7(), tenantId: till.tenantId, companyId: till.companyId, branchId: till.branchId, locationId: till.locationId,
+            productId: l.productId, batchId: a.batchId, quantity: `-${a.quantity}`, unit: l.unit, unitCost, movementType: "sale", sourceType: "sale", sourceId: p.saleId,
+            idempotencyKey: pi?.track ? `${ev.idempotencyKey}:${l.lineNo}:${i}` : `${ev.idempotencyKey}:${l.lineNo}`, occurredAt: new Date(ev.occurredAt),
+          },
+        });
+        costLines.push({ quantity: a.quantity, unitCost });
+      }
       const bal = await tx.$queryRaw<{ quantity: Prisma.Decimal }[]>`
         SELECT COALESCE(SUM(quantity),0) AS quantity FROM stock_movement WHERE product_id = ${l.productId}::uuid AND location_id = ${till.locationId}::uuid`;
       if (bal[0] && bal[0].quantity.lt(0)) oversold.push(l.productId);
@@ -189,6 +193,24 @@ export class SyncService {
     return new Prisma.Decimal(p.expectedClaimed).eq(expected) ? [] : ["EXPECTED_MISMATCH"];
   }
 
+  /** Splits a sale quantity over batches with stock, earliest expiry first (nulls last). The remainder, if any, has no batch. */
+  private async allocateFefo(tx: Prisma.TransactionClient, locationId: string, productId: string, quantity: string): Promise<Array<{ batchId: string | null; quantity: string }>> {
+    const rows = await tx.$queryRaw<{ batch_id: string; quantity: Prisma.Decimal }[]>`
+      SELECT batch_id, quantity FROM reporting.v_batch_balance
+      WHERE product_id = ${productId}::uuid AND location_id = ${locationId}::uuid AND quantity > 0
+      ORDER BY expiry_date ASC NULLS LAST, lot_code ASC`;
+    let left = new Prisma.Decimal(quantity);
+    const out: Array<{ batchId: string | null; quantity: string }> = [];
+    for (const r of rows) {
+      if (left.lte(0)) break;
+      const take = Prisma.Decimal.min(left, r.quantity);
+      out.push({ batchId: r.batch_id, quantity: take.toFixed(6) });
+      left = left.minus(take);
+    }
+    if (left.gt(0)) out.push({ batchId: null, quantity: left.toFixed(6) });
+    return out;
+  }
+
   private async acceptRefund(tx: Prisma.TransactionClient, till: TillRow, ev: Extract<TillEvent, { eventType: "sale.refunded" }>): Promise<string[]> {
     const p = ev.payload;
     const original = await tx.sale.findUnique({ where: { id: p.originalSaleId }, include: { lines: true } });
@@ -212,14 +234,35 @@ export class SyncService {
       if (!costByProduct.has(l.productId)) continue; // non-stocked line: no goods movement
       const unitCost = costByProduct.get(l.productId)!.toFixed(4);
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${l.productId}))`;
-      await tx.stockMovement.create({
-        data: {
-          id: uuidv7(), tenantId: till.tenantId, companyId: till.companyId, branchId: till.branchId, locationId: till.locationId,
-          productId: l.productId, quantity: l.quantity, unit: sold.unit, unitCost, movementType: "sale_return", sourceType: "refund", sourceId: p.refundId,
-          idempotencyKey: `${ev.idempotencyKey}:${l.lineNo}`, occurredAt: new Date(ev.occurredAt),
-        },
-      });
-      costLines.push({ quantity: l.quantity, unitCost });
+      // Returned goods go back to the batches the sale took them from (traceability), up to what each batch gave and has not already got back.
+      const took = origMovements.filter((m) => m.productId === l.productId && m.batchId);
+      const returns: Array<{ batchId: string | null; quantity: string }> = [];
+      if (took.length) {
+        const back = await tx.$queryRaw<{ batch_id: string; q: Prisma.Decimal }[]>`
+          SELECT batch_id, SUM(quantity) AS q FROM stock_movement
+          WHERE source_type = 'refund' AND batch_id IS NOT NULL AND product_id = ${l.productId}::uuid
+            AND source_id IN (SELECT id FROM sale_refund WHERE original_sale_id = ${original.id}::uuid) GROUP BY batch_id`;
+        const returned = new Map(back.map((b) => [b.batch_id, b.q]));
+        let left = new Prisma.Decimal(l.quantity);
+        for (const m of took) {
+          const room = m.quantity.abs().minus(returned.get(m.batchId!) ?? 0);
+          if (left.lte(0) || room.lte(0)) continue;
+          const take = Prisma.Decimal.min(left, room);
+          returns.push({ batchId: m.batchId, quantity: take.toFixed(6) });
+          left = left.minus(take);
+        }
+        if (left.gt(0)) returns.push({ batchId: null, quantity: left.toFixed(6) });
+      } else returns.push({ batchId: null, quantity: l.quantity });
+      for (const [i, a] of returns.entries()) {
+        await tx.stockMovement.create({
+          data: {
+            id: uuidv7(), tenantId: till.tenantId, companyId: till.companyId, branchId: till.branchId, locationId: till.locationId,
+            productId: l.productId, batchId: a.batchId, quantity: a.quantity, unit: sold.unit, unitCost, movementType: "sale_return", sourceType: "refund", sourceId: p.refundId,
+            idempotencyKey: took.length ? `${ev.idempotencyKey}:${l.lineNo}:${i}` : `${ev.idempotencyKey}:${l.lineNo}`, occurredAt: new Date(ev.occurredAt),
+          },
+        });
+        costLines.push({ quantity: a.quantity, unitCost });
+      }
     }
     await postJournal(tx, till, postRefund({ total: p.total, taxTotal: p.taxTotal, cost: costOf(costLines) }), { type: "refund", id: p.refundId }, new Date(ev.occurredAt));
     await tx.outboxEvent.create({ data: { id: uuidv7(), aggregate: "refund", eventType: "refund.accepted", payload: { refundId: p.refundId } } });

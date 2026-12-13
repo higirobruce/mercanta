@@ -79,3 +79,20 @@ describe("till variance posting", () => {
     assertBalanced(short);
   });
 });
+
+describe("goods receipt and costing", () => {
+  it("posts Dr Inventory / Cr GRNI and balances", async () => {
+    const { postGoodsReceipt } = await import("./ledger.js");
+    const d = postGoodsReceipt({ value: "12345" });
+    expect(d.lines.map((l) => l.account)).toEqual(["1300", "2000"]);
+    assertBalanced(d);
+  });
+  it("weighted average cost", async () => {
+    const { weightedAverageCost } = await import("./ledger.js");
+    expect(weightedAverageCost({ onHandQty: "10", currentCost: "100", inQty: "10", inCost: "200" })).toBe("150.0000");
+    expect(weightedAverageCost({ onHandQty: "0", currentCost: "100", inQty: "5", inCost: "200" })).toBe("200.0000");
+    expect(weightedAverageCost({ onHandQty: "-3", currentCost: "100", inQty: "5", inCost: "200" })).toBe("200.0000");
+    expect(weightedAverageCost({ onHandQty: "3", currentCost: "100", inQty: "1", inCost: "133.3333" })).toBe("108.3333");
+    expect(() => weightedAverageCost({ onHandQty: "1", currentCost: "1", inQty: "0", inCost: "1" })).toThrow();
+  });
+});

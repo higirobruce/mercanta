@@ -5,6 +5,7 @@ import { DecimalInput, dec, moneyString } from "./money.js";
 export const ACCOUNTS = {
   CASH: "1010",
   INVENTORY: "1300",
+  GRNI: "2000",
   VAT_PAYABLE: "2100",
   OPENING_EQUITY: "3000",
   SALES_REVENUE: "4000",
@@ -13,7 +14,7 @@ export const ACCOUNTS = {
   CASH_OVER_SHORT: "5200",
 } as const;
 
-export type PostingType = "sale" | "refund" | "adjustment" | "opening" | "till_variance";
+export type PostingType = "sale" | "refund" | "adjustment" | "opening" | "till_variance" | "goods_receipt";
 
 export interface JournalLineDraft {
   account: string;
@@ -96,6 +97,22 @@ export function postCashVariance(input: { variance: DecimalInput }): JournalDraf
   return compact("till_variance", v.isPositive()
     ? [line(ACCOUNTS.CASH, abs, D0), line(ACCOUNTS.CASH_OVER_SHORT, D0, abs)]
     : [line(ACCOUNTS.CASH_OVER_SHORT, abs, D0), line(ACCOUNTS.CASH, D0, abs)]);
+}
+
+/** Goods receipt: Dr Inventory, Cr Goods received not invoiced (cleared by the supplier invoice posting, later slice). */
+export function postGoodsReceipt(input: { value: DecimalInput }): JournalDraft {
+  const v = dec(input.value);
+  return compact("goods_receipt", [line(ACCOUNTS.INVENTORY, v, D0), line(ACCOUNTS.GRNI, D0, v)]);
+}
+
+/** Weighted-average cost after a receipt (M06-R07). With no (or negative) stock on hand the incoming cost is the new cost. Rounded half-up to 4 dp. */
+export function weightedAverageCost(input: { onHandQty: DecimalInput; currentCost: DecimalInput; inQty: DecimalInput; inCost: DecimalInput }): string {
+  const q0 = dec(input.onHandQty);
+  const inQ = dec(input.inQty);
+  if (!inQ.gt(0)) throw new Error("Received quantity must be positive");
+  if (!q0.gt(0)) return dec(input.inCost).toDecimalPlaces(4, Decimal.ROUND_HALF_UP).toFixed(4);
+  const total = q0.mul(dec(input.currentCost)).plus(inQ.mul(dec(input.inCost)));
+  return total.div(q0.plus(inQ)).toDecimalPlaces(4, Decimal.ROUND_HALF_UP).toFixed(4);
 }
 
 /** Opening stock: Dr Inventory, Cr Opening balance equity. */

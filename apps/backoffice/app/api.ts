@@ -8,3 +8,9 @@ export async function get<T>(path: string): Promise<T> {
   return (await res.json()) as T;
 }
 export const money = (v: string) => Number(v).toLocaleString("en-US", { maximumFractionDigits: 0 }); // display only
+
+export async function send<T>(method: "POST" | "PATCH", path: string, body: unknown): Promise<T> {
+  const res = await fetch(`${API}${path}`, { method, headers: { "x-api-key": KEY, "content-type": "application/json" }, body: JSON.stringify(body), cache: "no-store" });
+  if (!res.ok) throw new Error(`API ${method} ${path} failed: ${res.status} ${await res.text()}`);
+  return (await res.json()) as T;
+}

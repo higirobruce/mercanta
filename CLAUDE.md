@@ -3,7 +3,7 @@
 On-premises, offline-first supermarket OS for Rwanda. Source of truth: `docs/00-concept.md`. Resume from `docs/PROGRESS.md`. Design set: `docs/01-frd.md`, `02-schema-spec.md`, `api/openapi.yaml`, `03-ux-spec.md`, `04-technical-blueprint.md`, ADRs in `docs/architecture/adr/`, fiscal facts and gaps in `docs/requirements/fiscal-open-questions.md`.
 
 ## Status
-Slices 0-4 are built and tested (foundation; offline cash sale; ledger, refunds, reservations, outbox relay; fiscal provider + mock VSDC; cashier PIN login, till sessions, OIDC guard). Next: Slice 5 inventory (see PROGRESS.md).
+Slices 0-5 are built and tested (foundation; offline cash sale; ledger, refunds, reservations, outbox relay; fiscal provider + mock VSDC; cashier PIN login, till sessions, OIDC guard; inventory: goods receipt, batches/FEFO, stocktake, products/prices, audit). Next: Slice 6 payments or purchasing (see PROGRESS.md).
 
 ## Commands (repo root)
 - `pnpm install`; `pnpm build`; `pnpm typecheck`; `pnpm test`; `pnpm test:e2e`
@@ -12,7 +12,7 @@ Slices 0-4 are built and tested (foundation; offline cash sale; ledger, refunds,
 - Benchmarks: `node --no-warnings tools/bench/storage-sqlite.mjs`, `node tools/bench/storage-idb.mjs`
 
 ## Layout
-`apps/api` NestJS + Prisma (migrations in `apps/api/prisma/migrations`, hand-written SQL for triggers/views) · `apps/pos` till agent (`src/agent.ts`, `store.ts`, `server.ts`) + React UI (`src/ui`) · `apps/backoffice` Next.js (read-only Slice 1 pages) · `packages/domain` pure logic (money, pricing, windows, ids) · `packages/contracts` zod event schemas · `packages/auth` PIN hashing, signed credential bundles, lockout · `packages/fiscal` FiscalProvider + MockVsdc · `packages/hardware` printer interface + ESC/POS simulator · `tools/e2e` Playwright · `tools/bench`.
+`apps/api` NestJS + Prisma (migrations in `apps/api/prisma/migrations`, hand-written SQL for triggers/views) · `apps/pos` till agent (`src/agent.ts`, `store.ts`, `server.ts`) + React UI (`src/ui`) · `apps/backoffice` Next.js (mostly read-only; product price edit via server action) · `packages/domain` pure logic (money, pricing, windows, ids) · `packages/contracts` zod event schemas · `packages/auth` PIN hashing, signed credential bundles, lockout · `packages/fiscal` FiscalProvider + MockVsdc · `packages/hardware` printer interface + ESC/POS simulator · `tools/e2e` Playwright · `tools/bench`.
 
 ## Non-negotiable rules
 1. No floats for money/quantity: `decimal.js` strings; NUMERIC in Postgres.
@@ -26,7 +26,7 @@ Slices 0-4 are built and tested (foundation; offline cash sale; ledger, refunds,
 9. node:sqlite is loaded through `createRequire` (Vite strips the `node:` prefix).
 
 ## Known gaps / placeholders
-Admin auth: OIDC JWT guard (untested against real Keycloak) or, when OIDC env is unset, the static dev key (`x-api-key`, `dev-admin-key`). Till auth is a device token; cashier PIN login is built (scrypt, TOFU-pinned signing key; store not encrypted; see ADR 004 notes). Demo PINs: Alice 1111, Sam 2222, Mary 3333 (seed only). Fiscal window = provider's last RRA contact (via store server). Real VSDC client (only the mock exists), Tauri shell, real hardware drivers, voids, BullMQ consumers: not built. Till CLI requires login unless `REQUIRE_LOGIN=0`. Outbox relay runs only if `REDIS_URL` is set; API tests need Redis on 6379 (`redis-server --daemonize yes`). See PROGRESS.md.
+Admin auth: OIDC JWT guard (untested against real Keycloak) or, when OIDC env is unset, the static dev key (`x-api-key`, `dev-admin-key`). Till auth is a device token; cashier PIN login is built (scrypt, TOFU-pinned signing key; store not encrypted; see ADR 004 notes). Demo PINs: Alice 1111, Sam 2222, Mary 3333 (seed only). Fiscal window = provider's last RRA contact (via store server). Purchasing/AP (GRNI never cleared), real VSDC client (only the mock exists), Tauri shell, real hardware drivers, voids, BullMQ consumers: not built. Till CLI requires login unless `REQUIRE_LOGIN=0`. Outbox relay runs only if `REDIS_URL` is set; API tests need Redis on 6379 (`redis-server --daemonize yes`). See PROGRESS.md.
 
 ## Conventions
 Small commits; each slice ends with demo, tests, PROGRESS.md + CLAUDE.md updates, and owner approval before the next slice. Commit trailers per session attribution.

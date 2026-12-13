@@ -1,9 +1,10 @@
-import { BadRequestException, Body, Controller, Get, Inject, NotFoundException, Param, Post, Query, UseGuards } from "@nestjs/common";
+import { BadRequestException, Body, Controller, Get, Inject, NotFoundException, Param, Post, Query, Req, UseGuards } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { costOf, dec as d, postAdjustment, uuidv7 } from "@mercanta/domain";
 import { postJournal } from "../finance/posting.js";
 import { AdminGuard } from "../auth.js";
 import { MockVsdc, type FiscalProvider } from "@mercanta/fiscal";
+import { writeAudit } from "../inventory/inventory.controller.js";
 import { CredentialsService } from "../credentials/credentials.service.js";
 import { FISCAL_PROVIDER, FiscalService } from "../fiscal/fiscal.service.js";
 import { PrismaService } from "../prisma.service.js";
@@ -25,16 +26,28 @@ export class AdminController {
   }
 
   @Post("cashiers")
-  async createCashier(@Body() b: { name: string; role: "cashier" | "supervisor" | "manager"; pin: string }) {
+  async createCashier(@Req() req: { user?: { sub?: string } }, @Body() b: { name: string; role: "cashier" | "supervisor" | "manager"; pin: string }) {
     const t = await this.prisma.till.findFirstOrThrow();
-    try { return await this.creds.create({ tenantId: t.tenantId, companyId: t.companyId, branchId: t.branchId }, b); } catch (e) { throw new BadRequestException({ code: "INVALID_CASHIER", detail: String((e as Error).message) }); }
+    try { const c = await this.creds.create({ tenantId: t.tenantId, companyId: t.companyId, branchId: t.branchId }, b); await this.auditNow(req, "cashier.create", c.id, null, { name: c.name, role: c.role }); return c; } catch (e) { throw new BadRequestException({ code: "INVALID_CASHIER", detail: String((e as Error).message) }); }
   }
 
   @Post("cashiers/:id/pin")
-  setPin(@Param("id") id: string, @Body() b: { pin: string }) { return this.creds.setPin(id, b.pin).catch((e: Error) => { throw new BadRequestException({ code: "INVALID_PIN", detail: e.message }); }); }
+  async setPin(@Req() req: { user?: { sub?: string } }, @Param("id") id: string, @Body() b: { pin: string }) {
+    const r = await this.creds.setPin(id, b.pin).catch((e: Error) => { throw new BadRequestException({ code: "INVALID_PIN", detail: e.message }); });
+    await this.auditNow(req, "cashier.set_pin", id, null, { version: r.version }); // never the PIN itself
+    return r;
+  }
 
   @Post("cashiers/:id/revoke")
-  revokeCashier(@Param("id") id: string) { return this.creds.revoke(id); }
+  async revokeCashier(@Req() req: { user?: { sub?: string } }, @Param("id") id: string) {
+    const r = await this.creds.revoke(id);
+    await this.auditNow(req, "cashier.revoke", id, null, { revokedAt: r.revokedAt });
+    return r;
+  }
+
+  private auditNow(req: { user?: { sub?: string } }, action: string, id: string, before: unknown, after: unknown) {
+    return writeAudit(this.prisma as unknown as Prisma.TransactionClient, req.user?.sub ?? "admin-key", action, "cashier", id, before, after);
+  }
 
   @Get("sessions")
   async sessions(@Query("limit") limit = "50") {
@@ -134,13 +147,18 @@ export class AdminController {
 
   /** Stock adjustment (signed quantity delta) with its journal posting, valued at the product's current cost. */
   @Post("stock/adjustments")
-  async adjust(@Body() body: { productId: string; locationId?: string; quantity: string; reason: string; occurredAt?: string }) {
+  async adjust(@Req() req: { user?: { sub?: string } }, @Body() body: { productId: string; locationId?: string; quantity: string; reason: string; type?: string; occurredAt?: string }) {
+    if (body?.type !== undefined && !["adjustment", "wastage", "internal_use"].includes(body.type)) throw new BadRequestException({ code: "INVALID_ADJUSTMENT_TYPE" });
     if (!body?.productId || !/^-?\d+(\.\d+)?$/.test(String(body.quantity)) || !body.reason?.trim()) throw new BadRequestException({ code: "INVALID_ADJUSTMENT" });
     const product = await this.prisma.product.findUnique({ where: { id: body.productId } });
     if (!product) throw new NotFoundException({ code: "PRODUCT_NOT_FOUND" });
     const branch = await this.prisma.branch.findFirstOrThrow({ include: { company: true, locations: true } });
     const locationId = body.locationId ?? branch.locations[0]!.id;
-    return this.prisma.$transaction(async (tx) => this.writeAdjustment(tx, { tenantId: branch.company.tenantId, companyId: branch.companyId, branchId: branch.id }, locationId, product, body.quantity, body.reason, body.occurredAt ? new Date(body.occurredAt) : new Date(), "adjustment"));
+    return this.prisma.$transaction(async (tx) => {
+      const r = await this.writeAdjustment(tx, { tenantId: branch.company.tenantId, companyId: branch.companyId, branchId: branch.id }, locationId, product, body.quantity, body.reason, body.occurredAt ? new Date(body.occurredAt) : new Date(), body.type ?? "adjustment");
+      await writeAudit(tx, req.user?.sub ?? "admin-key", `stock.${body.type ?? "adjustment"}`, "stock_movement", r.movementId, null, { productId: body.productId, quantity: body.quantity, reason: body.reason });
+      return r;
+    });
   }
 
   /** Reconciliation of an OVERSOLD conflict: restores the negative balance to zero with an adjustment movement (never edits the sale). */
