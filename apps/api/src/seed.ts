@@ -1,6 +1,8 @@
 import "reflect-metadata";
 import { PrismaClient } from "@prisma/client";
+import { costOf, dec, postOpening } from "@mercanta/domain";
 import { hashToken } from "./auth.js";
+import { postJournal } from "./finance/posting.js";
 
 export const IDS = {
   tenant: "01900000-0000-7000-8000-000000000001",
@@ -61,7 +63,7 @@ export async function seedDemo(prisma: PrismaClient): Promise<void> {
     await prisma.product.upsert({
       where: { companyId_sku: { companyId: IDS.company, sku: p.sku } },
       update: {},
-      create: { id, companyId: IDS.company, sku: p.sku, names: { en: p.en, rw: p.rw, fr: p.fr }, unit: p.unit, taxCode: p.tax, unitPrice: p.price },
+      create: { id, companyId: IDS.company, sku: p.sku, names: { en: p.en, rw: p.rw, fr: p.fr }, unit: p.unit, taxCode: p.tax, unitPrice: p.price, unitCost: dec(p.price).mul("0.7").toFixed(4) },
     });
     const prod = await prisma.product.findUniqueOrThrow({ where: { companyId_sku: { companyId: IDS.company, sku: p.sku } } });
     // Demo barcodes use the GS1 restricted-circulation prefix 299 so they never collide with real products.
@@ -72,9 +74,10 @@ export async function seedDemo(prisma: PrismaClient): Promise<void> {
       await prisma.stockMovement.create({
         data: {
           id: `01900000-0000-7000-9000-${n.toString(16).padStart(12, "0")}`, tenantId: IDS.tenant, companyId: IDS.company, branchId: IDS.branch, locationId: IDS.shop,
-          productId: prod.id, quantity: p.stock, unit: p.unit, movementType: "opening", sourceType: "opening", sourceId: prod.id, idempotencyKey: key, occurredAt: new Date("2026-12-01T06:00:00Z"),
+          productId: prod.id, quantity: p.stock, unit: p.unit, unitCost: prod.unitCost.toFixed(4), movementType: "opening", sourceType: "opening", sourceId: prod.id, idempotencyKey: key, occurredAt: new Date("2026-12-01T06:00:00Z"),
         },
       });
+      await postJournal(prisma, { tenantId: IDS.tenant, companyId: IDS.company, branchId: IDS.branch }, postOpening({ value: costOf([{ quantity: p.stock, unitCost: prod.unitCost.toFixed(4) }]) }), { type: "opening", id: prod.id }, new Date("2026-12-01T06:00:00Z"));
     }
   }
 }

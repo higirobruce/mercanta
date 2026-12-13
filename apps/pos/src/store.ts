@@ -10,8 +10,8 @@ import type { CatalogueDelta } from "@mercanta/contracts";
 // Vite/Vitest strip the "node:" prefix from static imports of node:sqlite, so load it through require.
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
 
-export interface StoredEvent { seq: number; eventId: string; payload: string; occurredAt: string }
-export interface CatalogueRow { productId: string; sku: string; name: string; unit: string; taxCode: string; taxRate: string; unitPrice: string }
+export interface StoredEvent { seq: number; eventId: string; eventType: string; payload: string; occurredAt: string }
+export interface CatalogueRow { productId: string; sku: string; name: string; unit: string; taxCode: string; taxRate: string; unitPrice: string; isStocked: boolean }
 
 export class LocalStore {
   readonly db: DatabaseSyncType;
@@ -25,9 +25,14 @@ export class LocalStore {
       CREATE INDEX IF NOT EXISTS barcode_product ON barcode(product_id);
       CREATE TABLE IF NOT EXISTS sale_event (seq INTEGER PRIMARY KEY, event_id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, occurred_at TEXT NOT NULL, committed_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY REFERENCES sale_event(seq), state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT);
+      CREATE TABLE IF NOT EXISTS stock_estimate (product_id TEXT PRIMARY KEY, on_hand TEXT NOT NULL);
       CREATE TRIGGER IF NOT EXISTS sale_event_no_update BEFORE UPDATE ON sale_event BEGIN SELECT RAISE(ABORT, 'sale_event is append-only'); END;
       CREATE TRIGGER IF NOT EXISTS sale_event_no_delete BEFORE DELETE ON sale_event BEGIN SELECT RAISE(ABORT, 'sale_event is append-only'); END;
     `);
+    // v2 (Slice 2): event type column and stocked flag. Migrations are idempotent so older dev databases upgrade in place.
+    const cols = (t: string) => (this.db.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[]).map((c) => c.name);
+    if (!cols("sale_event").includes("event_type")) this.db.exec("ALTER TABLE sale_event ADD COLUMN event_type TEXT NOT NULL DEFAULT 'sale.completed'");
+    if (!cols("catalogue_item").includes("is_stocked")) this.db.exec("ALTER TABLE catalogue_item ADD COLUMN is_stocked INTEGER NOT NULL DEFAULT 1");
   }
   close() { this.db.close(); }
 
@@ -42,10 +47,10 @@ export class LocalStore {
   applyCatalogue(delta: CatalogueDelta) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const up = this.db.prepare("INSERT INTO catalogue_item(product_id,sku,name,unit,tax_code,tax_rate,unit_price) VALUES(?,?,?,?,?,?,?) ON CONFLICT(product_id) DO UPDATE SET sku=excluded.sku,name=excluded.name,unit=excluded.unit,tax_code=excluded.tax_code,tax_rate=excluded.tax_rate,unit_price=excluded.unit_price");
+      const up = this.db.prepare("INSERT INTO catalogue_item(product_id,sku,name,unit,tax_code,tax_rate,unit_price,is_stocked) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(product_id) DO UPDATE SET sku=excluded.sku,name=excluded.name,unit=excluded.unit,tax_code=excluded.tax_code,tax_rate=excluded.tax_rate,unit_price=excluded.unit_price,is_stocked=excluded.is_stocked");
       const bc = this.db.prepare("INSERT INTO barcode(code,product_id) VALUES(?,?) ON CONFLICT(code) DO UPDATE SET product_id=excluded.product_id");
       for (const p of delta.products) {
-        up.run(p.productId, p.sku, p.name, p.unit, p.taxCode, p.taxRate, p.unitPrice);
+        up.run(p.productId, p.sku, p.name, p.unit, p.taxCode, p.taxRate, p.unitPrice, p.isStocked ? 1 : 0);
         for (const c of p.barcodes) bc.run(c, p.productId);
       }
       this.setMeta("catalogue_cursor", delta.cursor);
@@ -57,32 +62,36 @@ export class LocalStore {
   }
 
   findByBarcode(code: string): CatalogueRow | null {
-    const r = this.db.prepare("SELECT c.* FROM barcode b JOIN catalogue_item c ON c.product_id=b.product_id WHERE b.code=?").get(code) as Record<string, string> | undefined;
+    const r = this.db.prepare("SELECT c.* FROM barcode b JOIN catalogue_item c ON c.product_id=b.product_id WHERE b.code=?").get(code) as Record<string, string | number> | undefined;
     return r ? this.row(r) : null;
   }
   findBySku(sku: string): CatalogueRow | null {
-    const r = this.db.prepare("SELECT * FROM catalogue_item WHERE sku=?").get(sku) as Record<string, string> | undefined;
+    const r = this.db.prepare("SELECT * FROM catalogue_item WHERE sku=?").get(sku) as Record<string, string | number> | undefined;
     return r ? this.row(r) : null;
+  }
+  isStocked(productId: string): boolean {
+    const r = this.db.prepare("SELECT is_stocked FROM catalogue_item WHERE product_id=?").get(productId) as { is_stocked: number } | undefined;
+    return r ? r.is_stocked === 1 : true;
   }
   search(q: string, limit = 20): CatalogueRow[] {
     const like = `%${q.replace(/[%_]/g, "")}%`;
-    return (this.db.prepare("SELECT * FROM catalogue_item WHERE name LIKE ? OR sku LIKE ? ORDER BY name LIMIT ?").all(like, like, limit) as Record<string, string>[]).map((r) => this.row(r));
+    return (this.db.prepare("SELECT * FROM catalogue_item WHERE name LIKE ? OR sku LIKE ? ORDER BY name LIMIT ?").all(like, like, limit) as Record<string, string | number>[]).map((r) => this.row(r));
   }
-  private row(r: Record<string, string>): CatalogueRow {
-    return { productId: r.product_id!, sku: r.sku!, name: r.name!, unit: r.unit!, taxCode: r.tax_code!, taxRate: r.tax_rate!, unitPrice: r.unit_price! };
+  private row(r: Record<string, string | number>): CatalogueRow {
+    return { productId: String(r.product_id), sku: String(r.sku), name: String(r.name), unit: String(r.unit), taxCode: String(r.tax_code), taxRate: String(r.tax_rate), unitPrice: String(r.unit_price), isStocked: Number(r.is_stocked ?? 1) === 1 };
   }
 
   /**
    * Atomically appends a sale event and its outbox row. `build` receives the next seq so the
    * event payload and key can embed it. Either both rows exist after a crash, or neither.
    */
-  commitSale(build: (seq: number) => { eventId: string; payload: unknown; occurredAt: string }, nowIso: string): number {
+  commitSale(build: (seq: number) => { eventId: string; payload: unknown; occurredAt: string }, nowIso: string, eventType = "sale.completed"): number {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const { m } = this.db.prepare("SELECT COALESCE(MAX(seq),0) AS m FROM sale_event").get() as { m: number };
       const seq = m + 1;
       const ev = build(seq);
-      this.db.prepare("INSERT INTO sale_event(seq,event_id,payload,occurred_at,committed_at) VALUES(?,?,?,?,?)").run(seq, ev.eventId, JSON.stringify(ev.payload), ev.occurredAt, nowIso);
+      this.db.prepare("INSERT INTO sale_event(seq,event_id,payload,occurred_at,committed_at,event_type) VALUES(?,?,?,?,?,?)").run(seq, ev.eventId, JSON.stringify(ev.payload), ev.occurredAt, nowIso, eventType);
       this.db.prepare("INSERT INTO outbox(seq,state) VALUES(?, 'pending')").run(seq);
       this.db.exec("COMMIT");
       return seq;
@@ -92,15 +101,39 @@ export class LocalStore {
     }
   }
 
+  private ev(r: Record<string, string | number>): StoredEvent {
+    return { seq: Number(r.seq), eventId: String(r.event_id), eventType: String(r.event_type ?? "sale.completed"), payload: String(r.payload), occurredAt: String(r.occurred_at) };
+  }
   getEvent(seq: number): StoredEvent | null {
     const r = this.db.prepare("SELECT * FROM sale_event WHERE seq=?").get(seq) as Record<string, string | number> | undefined;
-    return r ? { seq: Number(r.seq), eventId: String(r.event_id), payload: String(r.payload), occurredAt: String(r.occurred_at) } : null;
+    return r ? this.ev(r) : null;
   }
   listEvents(limit = 50): StoredEvent[] {
-    return (this.db.prepare("SELECT * FROM sale_event ORDER BY seq DESC LIMIT ?").all(limit) as Record<string, string | number>[]).map((r) => ({ seq: Number(r.seq), eventId: String(r.event_id), payload: String(r.payload), occurredAt: String(r.occurred_at) }));
+    return (this.db.prepare("SELECT * FROM sale_event ORDER BY seq DESC LIMIT ?").all(limit) as Record<string, string | number>[]).map((r) => this.ev(r));
+  }
+  eventsOfType(type: string): StoredEvent[] {
+    return (this.db.prepare("SELECT * FROM sale_event WHERE event_type=? ORDER BY seq").all(type) as Record<string, string | number>[]).map((r) => this.ev(r));
   }
   pending(limit: number): StoredEvent[] {
-    return (this.db.prepare("SELECT e.* FROM outbox o JOIN sale_event e ON e.seq=o.seq WHERE o.state='pending' ORDER BY o.seq LIMIT ?").all(limit) as Record<string, string | number>[]).map((r) => ({ seq: Number(r.seq), eventId: String(r.event_id), payload: String(r.payload), occurredAt: String(r.occurred_at) }));
+    return (this.db.prepare("SELECT e.* FROM outbox o JOIN sale_event e ON e.seq=o.seq WHERE o.state='pending' ORDER BY o.seq LIMIT ?").all(limit) as Record<string, string | number>[]).map((r) => this.ev(r));
+  }
+
+  replaceStockEstimate(items: Array<{ productId: string; onHand: string }>, tillCount: number) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.exec("DELETE FROM stock_estimate");
+      const ins = this.db.prepare("INSERT INTO stock_estimate(product_id,on_hand) VALUES(?,?)");
+      for (const i of items) ins.run(i.productId, i.onHand);
+      this.setMeta("till_count", String(tillCount));
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+  stockEstimate(productId: string): string | null {
+    const r = this.db.prepare("SELECT on_hand FROM stock_estimate WHERE product_id=?").get(productId) as { on_hand: string } | undefined;
+    return r?.on_hand ?? null;
   }
   pendingCount(): number {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE state='pending'").get() as { n: number }).n;

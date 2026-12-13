@@ -76,6 +76,7 @@ model Product {
   unit        String
   taxCode     String      @map("tax_code")
   unitPrice   Decimal     @map("unit_price") @db.Decimal(18, 4)
+  unitCost    Decimal     @default(0) @map("unit_cost") @db.Decimal(18, 4)
   isStocked   Boolean     @default(true) @map("is_stocked")
   updatedAt   DateTime    @default(now()) @map("updated_at") @db.Timestamptz
   tax         TaxCategory @relation(fields: [taxCode], references: [code])
@@ -113,6 +114,7 @@ model Sale {
   flags           String[]
   lines           SaleLine[]
   payments        SalePayment[]
+  refunds         SaleRefund[]
   @@unique([tillId, terminalSeq])
   @@index([occurredAt])
   @@map("sale")
@@ -156,6 +158,7 @@ model StockMovement {
   productId      String   @map("product_id") @db.Uuid
   quantity       Decimal  @db.Decimal(18, 6)
   unit           String
+  unitCost       Decimal  @default(0) @map("unit_cost") @db.Decimal(18, 4)
   movementType   String   @map("movement_type")
   sourceType     String   @map("source_type")
   sourceId       String   @map("source_id") @db.Uuid
@@ -185,4 +188,91 @@ model SyncConflict {
   createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz
   resolvedAt DateTime? @map("resolved_at") @db.Timestamptz
   @@map("sync_conflict")
+}
+
+model Account {
+  code String  @id
+  name String
+  type String
+  lines JournalLine[]
+  @@map("account")
+}
+
+model JournalEntry {
+  id          String        @id @db.Uuid
+  tenantId    String        @map("tenant_id") @db.Uuid
+  companyId   String        @map("company_id") @db.Uuid
+  branchId    String        @map("branch_id") @db.Uuid
+  postingType String        @map("posting_type")
+  sourceType  String        @map("source_type")
+  sourceId    String        @map("source_id") @db.Uuid
+  postedAt    DateTime      @map("posted_at") @db.Timestamptz
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz
+  lines       JournalLine[]
+  @@unique([sourceType, sourceId, postingType])
+  @@map("journal_entry")
+}
+
+model JournalLine {
+  id          String       @id @db.Uuid
+  entryId     String       @map("entry_id") @db.Uuid
+  lineNo      Int          @map("line_no")
+  accountCode String       @map("account_code")
+  debit       Decimal      @db.Decimal(18, 4)
+  credit      Decimal      @db.Decimal(18, 4)
+  entry       JournalEntry @relation(fields: [entryId], references: [id])
+  account     Account      @relation(fields: [accountCode], references: [code])
+  @@unique([entryId, lineNo])
+  @@map("journal_line")
+}
+
+model SaleRefund {
+  id               String   @id @db.Uuid
+  tenantId         String   @map("tenant_id") @db.Uuid
+  companyId        String   @map("company_id") @db.Uuid
+  branchId         String   @map("branch_id") @db.Uuid
+  locationId       String   @map("location_id") @db.Uuid
+  tillId           String   @map("till_id") @db.Uuid
+  terminalSeq      BigInt   @map("terminal_seq")
+  idempotencyKey   String   @unique @map("idempotency_key")
+  originalSaleId   String   @map("original_sale_id") @db.Uuid
+  receiptNo        String   @map("receipt_no")
+  cashierId        String   @map("cashier_id")
+  occurredAt       DateTime @map("occurred_at") @db.Timestamptz
+  receivedAt       DateTime @default(now()) @map("received_at") @db.Timestamptz
+  currency         String
+  subtotal         Decimal  @db.Decimal(18, 4)
+  taxTotal         Decimal  @map("tax_total") @db.Decimal(18, 4)
+  total            Decimal  @db.Decimal(18, 4)
+  original         Sale     @relation(fields: [originalSaleId], references: [id])
+  lines            SaleRefundLine[]
+  @@unique([tillId, terminalSeq])
+  @@map("sale_refund")
+}
+
+model SaleRefundLine {
+  id         String     @id @db.Uuid
+  refundId   String     @map("refund_id") @db.Uuid
+  saleLineNo Int        @map("sale_line_no")
+  saleId     String     @map("sale_id") @db.Uuid
+  productId  String     @map("product_id") @db.Uuid
+  quantity   Decimal    @db.Decimal(18, 6)
+  lineTotal  Decimal    @map("line_total") @db.Decimal(18, 4)
+  refund     SaleRefund @relation(fields: [refundId], references: [id])
+  @@map("sale_refund_line")
+}
+
+model StockReservation {
+  id         String    @id @db.Uuid
+  tillId     String    @map("till_id") @db.Uuid
+  locationId String    @map("location_id") @db.Uuid
+  saleId     String    @map("sale_id") @db.Uuid
+  productId  String    @map("product_id") @db.Uuid
+  quantity   Decimal   @db.Decimal(18, 6)
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz
+  consumedAt DateTime? @map("consumed_at") @db.Timestamptz
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  @@unique([saleId, productId])
+  @@index([productId, locationId])
+  @@map("stock_reservation")
 }

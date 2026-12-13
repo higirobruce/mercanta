@@ -1,8 +1,12 @@
-import { Controller, Inject, Get, NotFoundException, Param, Query, UseGuards } from "@nestjs/common";
+import { BadRequestException, Body, Controller, Get, Inject, NotFoundException, Param, Post, Query, UseGuards } from "@nestjs/common";
+import { Prisma } from "@prisma/client";
+import { costOf, dec as d, postAdjustment, uuidv7 } from "@mercanta/domain";
+import { postJournal } from "../finance/posting.js";
 import { AdminGuard } from "../auth.js";
 import { PrismaService } from "../prisma.service.js";
 
 const dec = (v: { toFixed(n: number): string }, n = 4) => v.toFixed(n);
+const dec4 = (v: { toFixed(n: number): string }) => v.toFixed(4);
 
 @Controller("admin")
 @UseGuards(AdminGuard)
@@ -21,6 +25,8 @@ export class AdminController {
     if (!s) throw new NotFoundException({ code: "SALE_NOT_FOUND" });
     const movements = await this.prisma.stockMovement.findMany({ where: { sourceType: "sale", sourceId: id }, orderBy: { occurredAt: "asc" } });
     const conflicts = await this.prisma.syncConflict.findMany({ where: { tillId: s.tillId, details: { path: ["saleId"], equals: id } } });
+    const refunds = await this.prisma.saleRefund.findMany({ where: { originalSaleId: id }, include: { lines: true }, orderBy: { occurredAt: "asc" } });
+    const entries = await this.prisma.journalEntry.findMany({ where: { OR: [{ sourceType: "sale", sourceId: id }, { sourceType: "refund", sourceId: { in: refunds.map((r) => r.id) } }] }, include: { lines: { orderBy: { lineNo: "asc" } } }, orderBy: { postedAt: "asc" } });
     return {
       id: s.id, receiptNo: s.receiptNo, tillId: s.tillId, cashierId: s.cashierId, occurredAt: s.occurredAt, receivedAt: s.receivedAt, currency: s.currency,
       subtotal: dec(s.subtotal), taxTotal: dec(s.taxTotal), total: dec(s.total),
@@ -28,6 +34,8 @@ export class AdminController {
       fiscalStatus: "not_submitted", // fiscal lifecycle arrives in Slice 3; never shown as fiscalized
       lines: s.lines.map((l) => ({ lineNo: l.lineNo, sku: l.sku, name: l.name, unit: l.unit, quantity: dec(l.quantity, 6), unitPrice: dec(l.unitPrice), taxCode: l.taxCode, taxRate: dec(l.taxRate, 2), lineTotal: dec(l.lineTotal) })),
       payments: s.payments.map((p) => ({ method: p.method, amount: dec(p.amount), tendered: dec(p.tendered), change: dec(p.change) })),
+      refunds: refunds.map((r) => ({ id: r.id, receiptNo: r.receiptNo, total: dec4(r.total), taxTotal: dec4(r.taxTotal), occurredAt: r.occurredAt, lines: r.lines.map((l) => ({ lineNo: l.saleLineNo, quantity: l.quantity.toFixed(6), lineTotal: dec4(l.lineTotal) })) })),
+      journal: entries.map((e) => ({ id: e.id, postingType: e.postingType, postedAt: e.postedAt, lines: e.lines.map((l) => ({ account: l.accountCode, debit: dec4(l.debit), credit: dec4(l.credit) })) })),
       movements: movements.map((m) => ({ id: m.id, productId: m.productId, locationId: m.locationId, quantity: dec(m.quantity, 6), type: m.movementType, occurredAt: m.occurredAt })),
     };
   }
@@ -54,5 +62,67 @@ export class AdminController {
   @Get("conflicts")
   conflicts() {
     return this.prisma.syncConflict.findMany({ orderBy: { createdAt: "desc" }, take: 100 });
+  }
+
+  @Get("journal")
+  async journal(@Query("limit") limit = "100") {
+    const rows = await this.prisma.journalEntry.findMany({ orderBy: { postedAt: "desc" }, take: Math.min(500, Number(limit) || 100), include: { lines: { orderBy: { lineNo: "asc" } } } });
+    return rows.map((e) => ({ id: e.id, postingType: e.postingType, sourceType: e.sourceType, sourceId: e.sourceId, postedAt: e.postedAt, lines: e.lines.map((l) => ({ account: l.accountCode, debit: dec4(l.debit), credit: dec4(l.credit) })) }));
+  }
+
+  @Get("trial-balance")
+  async trialBalance() {
+    const rows = await this.prisma.$queryRaw<{ code: string; name: string; type: string; debit: Prisma.Decimal; credit: Prisma.Decimal; balance: Prisma.Decimal }[]>`SELECT * FROM reporting.v_trial_balance ORDER BY code`;
+    const totalDebit = rows.reduce((x, r) => x.plus(r.debit), new Prisma.Decimal(0));
+    const totalCredit = rows.reduce((x, r) => x.plus(r.credit), new Prisma.Decimal(0));
+    return { rows: rows.map((r) => ({ code: r.code, name: r.name, type: r.type, debit: dec4(r.debit), credit: dec4(r.credit), balance: dec4(r.balance) })), totalDebit: dec4(totalDebit), totalCredit: dec4(totalCredit), balanced: totalDebit.eq(totalCredit) };
+  }
+
+  /** Stock adjustment (signed quantity delta) with its journal posting, valued at the product's current cost. */
+  @Post("stock/adjustments")
+  async adjust(@Body() body: { productId: string; locationId?: string; quantity: string; reason: string; occurredAt?: string }) {
+    if (!body?.productId || !/^-?\d+(\.\d+)?$/.test(String(body.quantity)) || !body.reason?.trim()) throw new BadRequestException({ code: "INVALID_ADJUSTMENT" });
+    const product = await this.prisma.product.findUnique({ where: { id: body.productId } });
+    if (!product) throw new NotFoundException({ code: "PRODUCT_NOT_FOUND" });
+    const branch = await this.prisma.branch.findFirstOrThrow({ include: { company: true, locations: true } });
+    const locationId = body.locationId ?? branch.locations[0]!.id;
+    return this.prisma.$transaction(async (tx) => this.writeAdjustment(tx, { tenantId: branch.company.tenantId, companyId: branch.companyId, branchId: branch.id }, locationId, product, body.quantity, body.reason, body.occurredAt ? new Date(body.occurredAt) : new Date(), "adjustment"));
+  }
+
+  /** Reconciliation of an OVERSOLD conflict: restores the negative balance to zero with an adjustment movement (never edits the sale). */
+  @Post("conflicts/:id/resolve")
+  async resolve(@Param("id") id: string) {
+    const c = await this.prisma.syncConflict.findUnique({ where: { id } });
+    if (!c) throw new NotFoundException({ code: "CONFLICT_NOT_FOUND" });
+    if (c.resolvedAt) return { alreadyResolved: true };
+    if (c.kind !== "OVERSOLD") throw new BadRequestException({ code: "NOT_RESOLVABLE", detail: `kind ${c.kind} needs manual review` });
+    const till = await this.prisma.till.findUniqueOrThrow({ where: { id: c.tillId } });
+    const productIds = (c.details as { productIds: string[] }).productIds;
+    return this.prisma.$transaction(async (tx) => {
+      const out: string[] = [];
+      for (const pid of [...productIds].sort()) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${pid}))`;
+        const bal = await tx.$queryRaw<{ q: Prisma.Decimal }[]>`SELECT COALESCE(SUM(quantity),0) AS q FROM stock_movement WHERE product_id = ${pid}::uuid AND location_id = ${till.locationId}::uuid`;
+        const q = bal[0]!.q;
+        if (q.gte(0)) continue;
+        const product = await tx.product.findUniqueOrThrow({ where: { id: pid } });
+        const m = await this.writeAdjustment(tx, till, till.locationId, product, q.abs().toFixed(6), `Oversell reconciliation for conflict ${id}`, new Date(), "adjustment");
+        out.push(m.movementId);
+      }
+      await tx.syncConflict.update({ where: { id }, data: { resolvedAt: new Date() } });
+      return { resolved: true, adjustmentMovements: out };
+    });
+  }
+
+  private async writeAdjustment(tx: Prisma.TransactionClient, ctx: { tenantId: string; companyId: string; branchId: string }, locationId: string, product: { id: string; unit: string; unitCost: Prisma.Decimal }, quantity: string, reason: string, at: Date, type: string) {
+    const movementId = uuidv7();
+    const unitCost = product.unitCost.toFixed(4);
+    await tx.stockMovement.create({
+      data: { id: movementId, tenantId: ctx.tenantId, companyId: ctx.companyId, branchId: ctx.branchId, locationId, productId: product.id, quantity, unit: product.unit, unitCost, movementType: type, sourceType: "adjustment", sourceId: movementId, idempotencyKey: `adj:${movementId}`, occurredAt: at },
+    });
+    const value = costOf([{ quantity, unitCost }]);
+    await postJournal(tx, ctx, postAdjustment({ value }), { type: "adjustment", id: movementId }, at);
+    await tx.outboxEvent.create({ data: { id: uuidv7(), aggregate: "stock", eventType: "stock.adjusted", payload: { movementId, reason } } });
+    return { movementId, reason };
   }
 }

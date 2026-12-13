@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, normalize } from "node:path";
 import { EscPosPrinterSimulator } from "@mercanta/hardware";
-import { NotFoundError, SaleBlockedError, TillAgent } from "./agent.js";
+import { NotFoundError, SaleBlockedError, StockRefusedError, TillAgent } from "./agent.js";
 import { LocalStore } from "./store.js";
 
 const MIME: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".json": "application/json" };
@@ -28,6 +28,8 @@ export function startTillServer(opts: { port: number; agent: TillAgent; printer:
       if (url.pathname === "/api/search") return send(res, 200, agent.o.store.search(url.searchParams.get("q") ?? ""));
       if (url.pathname === "/api/sales" && req.method === "GET") return send(res, 200, agent.recentSales());
       if (url.pathname === "/api/sale" && req.method === "POST") return send(res, 201, await agent.sell(await readBody(req)));
+      if (url.pathname.startsWith("/api/refundable/")) return send(res, 200, agent.refundable(Number(url.pathname.split("/").pop())));
+      if (url.pathname === "/api/refund" && req.method === "POST") return send(res, 201, await agent.refund(await readBody(req)));
       if (url.pathname.startsWith("/api/reprint/") && req.method === "POST") { await agent.reprint(Number(url.pathname.split("/").pop())); return send(res, 200, { ok: true }); }
       if (url.pathname === "/api/sync" && req.method === "POST") { await agent.syncNow(); return send(res, 200, agent.state()); }
       // Simulator controls (hardware/network faults) used by demos and E2E tests.
@@ -46,6 +48,7 @@ export function startTillServer(opts: { port: number; agent: TillAgent; printer:
       send(res, 404, { code: "NOT_FOUND" });
     } catch (e) {
       if (e instanceof SaleBlockedError) return send(res, 409, { code: "SALE_BLOCKED", reason: e.reason, message: e.message });
+      if (e instanceof StockRefusedError) return send(res, 409, { code: e.code, items: e.items, message: e.message });
       if (e instanceof NotFoundError) return send(res, 404, { code: "NOT_FOUND", message: e.message });
       send(res, 400, { code: "BAD_REQUEST", message: e instanceof Error ? e.message : String(e) });
     }

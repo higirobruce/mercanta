@@ -1,5 +1,6 @@
-import type { CatalogueDelta, EventBatchResult, SaleCompletedPayload, TillEvent } from "@mercanta/contracts";
-import { RWF, canSell, dec, idempotencyKey, priceSale, settleCash, uuidv7, windowStatus, FISCAL_WINDOW, OPERATIONAL_WINDOW, type CatalogueItem, type WindowConfig } from "@mercanta/domain";
+import type { CatalogueDelta, EventBatchResult, SaleCompletedPayload, SaleRefundedPayload, StockSnapshot, TillEvent } from "@mercanta/contracts";
+import { Decimal } from "decimal.js";
+import { RWF, canSell, dec, idempotencyKey, priceRefund, priceSale, qtyString, settleCash, uuidv7, windowStatus, FISCAL_WINDOW, OPERATIONAL_WINDOW, type CatalogueItem, type WindowConfig } from "@mercanta/domain";
 import { printReceipt, type PrinterAdapter, type ReceiptData } from "@mercanta/hardware";
 import { LocalStore, type CatalogueRow } from "./store.js";
 
@@ -7,6 +8,12 @@ export class SaleBlockedError extends Error {
   constructor(public reason: string) { super(`Sale blocked: ${reason}`); }
 }
 export class NotFoundError extends Error {}
+/** Stock refusal: from the store server (online) or from the till's conservative offline share (ADR 012). */
+export class StockRefusedError extends Error {
+  constructor(public code: "INSUFFICIENT_STOCK" | "OFFLINE_STOCK_LIMIT", public items: Array<{ sku: string; name: string; available: string; requested: string }>) {
+    super(`${code}: ${items.map((i) => `${i.name} (available ${i.available}, requested ${i.requested})`).join("; ")}`);
+  }
+}
 
 export interface AgentOptions {
   tillId: string;
@@ -25,6 +32,7 @@ export interface AgentOptions {
   batchSize?: number;
 }
 
+export interface RefundInput { seq: number; lines: Array<{ lineNo: number; quantity: string }> }
 export interface CartInput { lines: Array<{ barcode?: string; sku?: string; quantity: string }>; tendered: string }
 
 export class TillAgent {
@@ -90,6 +98,7 @@ export class TillAgent {
     const pay = settleCash(priced.total, input.tendered, RWF);
     const occurredAt = new Date(this.now).toISOString();
     const saleId = uuidv7(this.now);
+    await this.ensureStock(saleId, priced.lines.map((l) => ({ productId: l.productId, sku: l.sku, name: l.name, unit: l.unit, quantity: l.quantity })));
     let payload!: SaleCompletedPayload;
     const seq = this.o.store.commitSale((seq) => {
       payload = {
@@ -112,6 +121,99 @@ export class TillAgent {
     return { seq, receiptNo: payload.receiptNo, total: payload.total, change: pay.change, printed, receipt };
   }
 
+  /**
+   * Stock check before a sale is committed (ADR 012). Online: reserve at the store server, which refuses the last unit to the second till.
+   * Server unreachable: conservative offline share = floor(on-hand at last sync / number of tills) per product, counting this till's unsynced sales.
+   * Weighed goods use the same share to 3 decimals. Unknown stock (never synced) is refused.
+   */
+  private async ensureStock(saleId: string, lines: Array<{ productId: string; sku: string; name: string; unit: string; quantity: string }>) {
+    const stocked = lines.filter((l) => this.o.store.isStocked(l.productId));
+    if (stocked.length === 0) return;
+    const merged = new Map<string, { productId: string; sku: string; name: string; unit: string; quantity: Decimal }>();
+    for (const l of stocked) merged.set(l.productId, { ...l, quantity: (merged.get(l.productId)?.quantity ?? new Decimal(0)).plus(l.quantity) });
+    if (this.networkUp) {
+      try {
+        const res = await this.o.fetchFn(`${this.o.apiBase}/sync/terminals/${this.o.tillId}/reservations`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${this.o.deviceToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ saleId, lines: [...merged.values()].map((m) => ({ productId: m.productId, quantity: qtyString(m.quantity) })) }),
+        });
+        if (res.status === 409) {
+          const body = (await res.json()) as { items: Array<{ productId: string; available: string; requested: string }> };
+          throw new StockRefusedError("INSUFFICIENT_STOCK", body.items.map((i) => ({ sku: merged.get(i.productId)?.sku ?? "", name: merged.get(i.productId)?.name ?? i.productId, available: i.available, requested: i.requested })));
+        }
+        if (res.ok) return;
+        // any other server answer: treat the store server as unavailable and fall through to the offline rule
+      } catch (e) {
+        if (e instanceof StockRefusedError) throw e;
+      }
+    }
+    const tillCount = Math.max(1, Number(this.o.store.getMeta("till_count") ?? 1));
+    const soldPending = new Map<string, Decimal>();
+    for (const ev of this.o.store.pending(100000)) {
+      if (ev.eventType !== "sale.completed") continue;
+      for (const l of (JSON.parse(ev.payload) as SaleCompletedPayload).lines) soldPending.set(l.productId, (soldPending.get(l.productId) ?? new Decimal(0)).plus(l.quantity));
+    }
+    const refused: StockRefusedError["items"] = [];
+    for (const m of merged.values()) {
+      const est = this.o.store.stockEstimate(m.productId);
+      const onHand = est === null ? new Decimal(0) : new Decimal(est);
+      const share = onHand.div(tillCount).toDecimalPlaces(m.unit === "pc" ? 0 : 3, Decimal.ROUND_DOWN);
+      const available = Decimal.max(0, share.minus(soldPending.get(m.productId) ?? 0));
+      if (est === null || m.quantity.gt(available)) refused.push({ sku: m.sku, name: m.name, available: available.toFixed(6), requested: m.quantity.toFixed(6) });
+    }
+    if (refused.length) throw new StockRefusedError("OFFLINE_STOCK_LIMIT", refused);
+  }
+
+  async refund(input: RefundInput): Promise<{ seq: number; receiptNo: string; total: string; printed: boolean }> {
+    const lastMs = this.o.store.getMeta("last_sync_at");
+    const block = canSell(this.now, lastMs ? Number(lastMs) : null, lastMs ? Number(lastMs) : null, { operational: this.o.operationalWindow, fiscal: this.o.fiscalWindow, fiscalRequired: this.o.fiscalRequired });
+    if (block.blocked) throw new SaleBlockedError(block.reason);
+    const orig = this.o.store.getEvent(input.seq);
+    if (!orig || orig.eventType !== "sale.completed") throw new NotFoundError(`No sale with seq ${input.seq} on this till`);
+    const sale = JSON.parse(orig.payload) as SaleCompletedPayload;
+    const done = new Map<number, { quantity: Decimal; amount: Decimal }>();
+    for (const e of this.o.store.eventsOfType("sale.refunded")) {
+      const rp = JSON.parse(e.payload) as SaleRefundedPayload;
+      if (rp.originalSaleId !== sale.saleId) continue;
+      for (const l of rp.lines) {
+        const cur = done.get(l.lineNo) ?? { quantity: new Decimal(0), amount: new Decimal(0) };
+        done.set(l.lineNo, { quantity: cur.quantity.plus(l.quantity), amount: cur.amount.plus(l.lineTotal) });
+      }
+    }
+    const priced = priceRefund(sale.lines, done, input.lines, RWF);
+    const occurredAt = new Date(this.now).toISOString();
+    let payload!: SaleRefundedPayload;
+    const seq = this.o.store.commitSale((seq) => {
+      payload = {
+        refundId: uuidv7(this.now), originalSaleId: sale.saleId, originalReceiptNo: sale.receiptNo, tillId: this.o.tillId, cashierId: this.o.cashierId,
+        receiptNo: `${this.o.tillId.slice(-2).toUpperCase()}-${String(seq).padStart(6, "0")}`, currency: priced.currency,
+        lines: priced.lines, taxSummary: priced.taxSummary, subtotal: priced.subtotal, taxTotal: priced.taxTotal, total: priced.total, payments: [{ method: "cash", amount: priced.total }],
+      };
+      return { eventId: uuidv7(this.now), payload, occurredAt };
+    }, occurredAt, "sale.refunded");
+    let printed = false;
+    try {
+      await printReceipt(this.o.printer, this.refundReceiptFor(payload, sale, occurredAt));
+      await this.o.printer.kickDrawer();
+      printed = true;
+    } catch { /* reprintable */ }
+    void this.syncNow();
+    return { seq, receiptNo: payload.receiptNo, total: payload.total, printed };
+  }
+
+  private refundReceiptFor(p: SaleRefundedPayload, sale: SaleCompletedPayload, occurredAt: string): ReceiptData {
+    const lines = p.lines.map((l, i) => {
+      const o = sale.lines.find((x) => x.lineNo === l.lineNo)!;
+      return { ...o, lineNo: i + 1, quantity: l.quantity, lineTotal: l.lineTotal };
+    });
+    return {
+      storeName: this.o.storeName, receiptNo: p.receiptNo, tillId: p.tillId, cashierId: p.cashierId, dateTime: occurredAt.replace("T", " ").slice(0, 16), kind: "refund", originalReceiptNo: p.originalReceiptNo,
+      sale: { currency: p.currency, lines, taxSummary: p.taxSummary, subtotal: p.subtotal, taxTotal: p.taxTotal, total: p.total },
+      fiscal: { status: "pending" },
+    };
+  }
+
   private receiptFor(p: SaleCompletedPayload, occurredAt: string): ReceiptData {
     const pay = p.payments[0]!;
     return {
@@ -125,21 +227,52 @@ export class TillAgent {
   async reprint(seq: number): Promise<void> {
     const ev = this.o.store.getEvent(seq);
     if (!ev) throw new NotFoundError(`No sale with seq ${seq}`);
+    if (ev.eventType === "sale.refunded") {
+      const rp = JSON.parse(ev.payload) as SaleRefundedPayload;
+      const origSale = this.o.store.eventsOfType("sale.completed").map((e) => JSON.parse(e.payload) as SaleCompletedPayload).find((x) => x.saleId === rp.originalSaleId);
+      if (!origSale) throw new NotFoundError("Original sale not on this till");
+      await printReceipt(this.o.printer, this.refundReceiptFor(rp, origSale, ev.occurredAt));
+      return;
+    }
     await printReceipt(this.o.printer, this.receiptFor(JSON.parse(ev.payload), ev.occurredAt));
   }
 
   recentSales() {
     return this.o.store.listEvents(20).map((e) => {
-      const p = JSON.parse(e.payload) as SaleCompletedPayload;
-      return { seq: e.seq, receiptNo: p.receiptNo, total: p.total, occurredAt: e.occurredAt, lines: p.lines.length };
+      const p = JSON.parse(e.payload) as SaleCompletedPayload | SaleRefundedPayload;
+      return { seq: e.seq, kind: e.eventType === "sale.refunded" ? "refund" : "sale", receiptNo: p.receiptNo, total: p.total, occurredAt: e.occurredAt, lines: p.lines.length };
     });
   }
 
+  /** Lines of a local sale with how much of each can still be refunded (drives the refund screen). */
+  refundable(seq: number) {
+    const orig = this.o.store.getEvent(seq);
+    if (!orig || orig.eventType !== "sale.completed") throw new NotFoundError(`No sale with seq ${seq} on this till`);
+    const sale = JSON.parse(orig.payload) as SaleCompletedPayload;
+    const done = new Map<number, Decimal>();
+    for (const e of this.o.store.eventsOfType("sale.refunded")) {
+      const rp = JSON.parse(e.payload) as SaleRefundedPayload;
+      if (rp.originalSaleId !== sale.saleId) continue;
+      for (const l of rp.lines) done.set(l.lineNo, (done.get(l.lineNo) ?? new Decimal(0)).plus(l.quantity));
+    }
+    return { seq, receiptNo: sale.receiptNo, lines: sale.lines.map((l) => ({ lineNo: l.lineNo, name: l.name, unit: l.unit, sold: l.quantity, remaining: new Decimal(l.quantity).minus(done.get(l.lineNo) ?? 0).toFixed(6), unitPrice: l.unitPrice })) };
+  }
+
   // ---------- syncing ----------
-  /** Serialised: concurrent callers share one run. Never throws; failures are recorded and retried later. */
+  /**
+   * Serialised and coalescing: at most one run in flight plus one queued. A caller arriving mid-run gets a fresh run after it
+   * (so a network change made after the in-flight run started is always honoured). Never throws; failures are recorded and retried later.
+   */
+  private queued: Promise<unknown> | null = null;
   syncNow(): Promise<unknown> {
-    if (!this.syncing) this.syncing = this.runSync().finally(() => { this.syncing = null; });
-    return this.syncing;
+    if (!this.syncing) {
+      this.syncing = this.runSync().finally(() => { this.syncing = null; });
+      return this.syncing;
+    }
+    if (!this.queued) {
+      this.queued = this.syncing.then(() => { this.queued = null; return this.syncNow(); });
+    }
+    return this.queued;
   }
 
   private async runSync(): Promise<void> {
@@ -153,7 +286,7 @@ export class TillAgent {
         const batch = s.pending(this.o.batchSize);
         if (batch.length === 0) break;
         const events: TillEvent[] = batch.map((e) => ({
-          eventType: "sale.completed", eventId: e.eventId, idempotencyKey: idempotencyKey(this.o.tillId, e.seq), seq: e.seq, occurredAt: e.occurredAt, payload: JSON.parse(e.payload),
+          eventType: e.eventType as TillEvent["eventType"], eventId: e.eventId, idempotencyKey: idempotencyKey(this.o.tillId, e.seq), seq: e.seq, occurredAt: e.occurredAt, payload: JSON.parse(e.payload),
         }));
         let result: EventBatchResult;
         try {
@@ -171,6 +304,9 @@ export class TillAgent {
         if (result.ackedThroughSeq <= before) { stalled = true; break; } // no progress: avoid spinning, retry next cycle
       }
       if (stalled) throw new Error("server made no progress on the outbox");
+      // After our sales are acknowledged, take a fresh stock snapshot: the basis of the offline share (ADR 012).
+      const snap = await this.http<StockSnapshot>("/stock");
+      s.replaceStockEstimate(snap.items, snap.tillCount);
       s.setMeta("last_sync_at", String(this.now)); // a full round trip succeeded: refresh windows
       this.lastError = null;
     } catch (e) {

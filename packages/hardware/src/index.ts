@@ -28,6 +28,9 @@ export interface ReceiptData {
   tendered?: string;
   change?: string;
   fiscal: FiscalBlock;
+  /** Refund receipts reference the original sale (a refund is a cancellation of it, never an edit). */
+  kind?: "sale" | "refund";
+  originalReceiptNo?: string;
 }
 
 const ESC = 0x1b;
@@ -50,6 +53,8 @@ function fmt(amount: string): string {
 export function renderReceiptText(r: ReceiptData): string[] {
   const out: string[] = [];
   out.push(r.storeName.slice(0, WIDTH));
+  const refund = r.kind === "refund";
+  if (refund) out.push(`*** REFUND of receipt ${r.originalReceiptNo} ***`);
   out.push(`Receipt ${r.receiptNo}`);
   out.push(`${r.dateTime}  Till ${r.tillId.slice(0, 8)}  Cashier ${r.cashierId}`);
   out.push("-".repeat(WIDTH));
@@ -58,10 +63,11 @@ export function renderReceiptText(r: ReceiptData): string[] {
     out.push(pad(`  ${fmt(l.quantity)} ${l.unit} x ${fmt(l.unitPrice)} ${l.taxCode}`, fmt(l.lineTotal)));
   }
   out.push("-".repeat(WIDTH));
-  out.push(pad("TOTAL " + r.sale.currency, fmt(r.sale.total)));
+  out.push(pad((refund ? "REFUND TOTAL " : "TOTAL ") + r.sale.currency, fmt(r.sale.total)));
   for (const t of r.sale.taxSummary) out.push(pad(`  Tax ${t.taxCode} ${fmt(t.taxRate)}%`, fmt(t.taxAmount)));
-  if (r.tendered) out.push(pad("Cash", fmt(r.tendered)));
-  if (r.change) out.push(pad("Change", fmt(r.change)));
+  if (refund) out.push(pad("Cash refunded", fmt(r.sale.total)));
+  if (!refund && r.tendered) out.push(pad("Cash", fmt(r.tendered)));
+  if (!refund && r.change) out.push(pad("Change", fmt(r.change)));
   out.push("-".repeat(WIDTH));
   // Never present an unacknowledged document as fiscalized.
   if (r.fiscal.status === "acknowledged" && r.fiscal.lines) out.push(...r.fiscal.lines);

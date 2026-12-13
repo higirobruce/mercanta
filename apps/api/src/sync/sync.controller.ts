@@ -1,4 +1,4 @@
-import { Body, Controller, Inject, Get, Param, Post, Query, Req, UseGuards } from "@nestjs/common";
+import { Body, Controller, Delete, Get, Inject, Param, Post, Query, Req, UseGuards } from "@nestjs/common";
 import { DeviceGuard } from "../auth.js";
 import { SyncService } from "./sync.service.js";
 
@@ -15,6 +15,21 @@ export class SyncController {
   @Post("events")
   events(@Req() req: { till: never }, @Body() body: unknown) {
     return this.sync.ingest(req.till, body);
+  }
+
+  @Post("reservations")
+  reserve(@Req() req: { till: never }, @Body() body: unknown) {
+    return this.sync.reserve(req.till, body);
+  }
+
+  @Delete("reservations/:saleId")
+  release(@Param("saleId") saleId: string) {
+    return this.sync.release(saleId);
+  }
+
+  @Get("stock")
+  stock(@Req() req: { till: never }) {
+    return this.sync.stockSnapshot(req.till);
   }
 
   @Get("status")

@@ -36,19 +36,54 @@ export const SaleCompletedPayloadSchema = z.object({
   payments: z.array(CashPaymentSchema).min(1),
 });
 
-export const TillEventSchema = z.object({
-  eventType: z.literal("sale.completed"),
+const eventBase = {
   eventId: z.string().uuid(),
   idempotencyKey: z.string().min(3),
   seq: z.number().int().positive(),
   occurredAt: z.string().datetime(),
-  payload: SaleCompletedPayloadSchema,
+};
+
+export const SaleEventSchema = z.object({ eventType: z.literal("sale.completed"), ...eventBase, payload: SaleCompletedPayloadSchema });
+
+export const SaleRefundedPayloadSchema = z.object({
+  refundId: z.string().uuid(),
+  originalSaleId: z.string().uuid(),
+  originalReceiptNo: z.string().min(1),
+  tillId: z.string().uuid(),
+  cashierId: z.string().min(1),
+  receiptNo: z.string().min(1),
+  currency: z.string().length(3),
+  lines: z.array(z.object({ lineNo: z.number().int().positive(), productId: z.string().uuid(), quantity: decimalStr, lineTotal: decimalStr, taxCode: z.string(), taxRate: decimalStr })).min(1),
+  taxSummary: z.array(z.object({ taxCode: z.string(), taxRate: decimalStr, taxableAmount: decimalStr, taxAmount: decimalStr, total: decimalStr })),
+  subtotal: decimalStr,
+  taxTotal: decimalStr,
+  total: decimalStr,
+  payments: z.array(z.object({ method: z.literal("cash"), amount: decimalStr })).min(1),
 });
+export const RefundEventSchema = z.object({ eventType: z.literal("sale.refunded"), ...eventBase, payload: SaleRefundedPayloadSchema });
+
+export const TillEventSchema = z.discriminatedUnion("eventType", [SaleEventSchema, RefundEventSchema]);
 
 export const EventBatchSchema = z.object({ events: z.array(TillEventSchema).min(1).max(200) });
 
+export const ReservationRequestSchema = z.object({
+  saleId: z.string().uuid(),
+  lines: z.array(z.object({ productId: z.string().uuid(), quantity: decimalStr })).min(1),
+});
+export type ReservationRequest = z.infer<typeof ReservationRequestSchema>;
+export interface ReservationConflict { code: "INSUFFICIENT_STOCK"; items: Array<{ productId: string; available: string; requested: string }> }
+
+export interface StockSnapshot {
+  serverTime: string;
+  tillCount: number;
+  items: Array<{ productId: string; onHand: string }>;
+}
+
 export type SaleCompletedPayload = z.infer<typeof SaleCompletedPayloadSchema>;
+export type SaleRefundedPayload = z.infer<typeof SaleRefundedPayloadSchema>;
 export type TillEvent = z.infer<typeof TillEventSchema>;
+export type SaleEvent = z.infer<typeof SaleEventSchema>;
+export type RefundEvent = z.infer<typeof RefundEventSchema>;
 export type EventBatch = z.infer<typeof EventBatchSchema>;
 
 export interface EventResult {
@@ -65,7 +100,7 @@ export interface EventBatchResult {
 export interface CatalogueDelta {
   cursor: string;
   products: Array<{
-    productId: string; sku: string; name: string; unit: string; taxCode: string; taxRate: string; unitPrice: string; barcodes: string[];
+    productId: string; sku: string; name: string; unit: string; taxCode: string; taxRate: string; unitPrice: string; isStocked: boolean; barcodes: string[];
   }>;
   serverTime: string;
 }
