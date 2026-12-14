@@ -1,5 +1,6 @@
 import { Body, Controller, Delete, Get, Inject, Param, Post, Query, Req, UseGuards } from "@nestjs/common";
 import { DeviceGuard } from "../auth.js";
+import { PaymentsService } from "../payments/payments.service.js";
 import { CredentialsService } from "../credentials/credentials.service.js";
 import { FiscalService } from "../fiscal/fiscal.service.js";
 import { SyncService } from "./sync.service.js";
@@ -7,7 +8,7 @@ import { SyncService } from "./sync.service.js";
 @Controller("sync/terminals/:tillId")
 @UseGuards(DeviceGuard)
 export class SyncController {
-  constructor(@Inject(SyncService) private readonly sync: SyncService, @Inject(FiscalService) private readonly fiscal: FiscalService, @Inject(CredentialsService) private readonly creds: CredentialsService) {}
+  constructor(@Inject(SyncService) private readonly sync: SyncService, @Inject(FiscalService) private readonly fiscal: FiscalService, @Inject(CredentialsService) private readonly creds: CredentialsService, @Inject(PaymentsService) private readonly payments: PaymentsService) {}
 
   @Get("catalogue")
   catalogue(@Query("since") since?: string) {
@@ -44,6 +45,21 @@ export class SyncController {
   @Get("credentials")
   credentials(@Req() req: { till: { id: string; companyId: string; branchId: string } }) {
     return this.creds.bundleFor(req.till);
+  }
+
+  @Post("payments")
+  initiatePayment(@Req() req: { till: never }, @Body() body: never) {
+    return this.payments.initiate(req.till, body);
+  }
+
+  @Get("payments/:intentId")
+  paymentStatus(@Req() req: { till: never }, @Param("intentId") intentId: string) {
+    return this.payments.status(req.till, intentId);
+  }
+
+  @Post("payments/:intentId/cancel")
+  cancelPayment(@Req() req: { till: never }, @Param("intentId") intentId: string) {
+    return this.payments.cancel(req.till, intentId);
   }
 
   @Get("status")

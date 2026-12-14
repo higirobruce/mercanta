@@ -3,6 +3,13 @@ import { FiscalError, type FiscalProvider, type FiscalRequest, type FiscalRespon
 import { dec, summarizeTax, uuidv7, RWF } from "@mercanta/domain";
 import { PrismaService } from "../prisma.service.js";
 
+/** RRA payment codes (S2 §4.10): 01 cash, 05 card, 06 mobile money, 07 other. A split across different kinds is sent as 07: this mapping is UNVERIFIED with RRA. */
+export function paymentCodeOf(methods: string[]): "01" | "05" | "06" | "07" {
+  const code = (m: string) => (m === "cash" ? "01" : m === "card" ? "05" : m.startsWith("momo") ? "06" : "07");
+  const set = new Set(methods.map(code));
+  return set.size === 1 ? ([...set][0] as "01" | "05" | "06" | "07") : "07";
+}
+
 export const FISCAL_PROVIDER = Symbol("FISCAL_PROVIDER");
 
 /**
@@ -43,11 +50,11 @@ export class FiscalService {
     let issued = 0;
     try {
       await this.health();
-      const sales = await this.prisma.sale.findMany({ where: { NOT: { id: { in: (await this.docIds("sale")) } } }, include: { lines: true }, orderBy: { receivedAt: "asc" }, take: limit });
+      const sales = await this.prisma.sale.findMany({ where: { NOT: { id: { in: (await this.docIds("sale")) } } }, include: { lines: true, payments: true }, orderBy: { receivedAt: "asc" }, take: limit });
       for (const s of sales) {
         const t = summarizeTax(s.lines.map((l) => ({ taxCode: l.taxCode, taxRate: l.taxRate.toFixed(2), lineTotal: dec(l.lineTotal.toFixed(4)) })), RWF);
         if (await this.issue({ tenantId: s.tenantId, companyId: s.companyId, branchId: s.branchId, tillId: s.tillId, terminalSeq: s.terminalSeq }, "sale", s.id, {
-          documentId: s.id, kind: "NS", localReceiptNo: s.receiptNo, occurredAt: s.occurredAt.toISOString(), currency: s.currency, total: s.total.toFixed(4), taxLines: t.taxSummary, paymentCode: "01",
+          documentId: s.id, kind: "NS", localReceiptNo: s.receiptNo, occurredAt: s.occurredAt.toISOString(), currency: s.currency, total: s.total.toFixed(4), taxLines: t.taxSummary, paymentCode: paymentCodeOf(s.payments.map((x) => x.method)),
         })) issued++; else break; // provider trouble: stop, keep order, retry next tick
       }
       const refunds = await this.prisma.saleRefund.findMany({ where: { NOT: { id: { in: (await this.docIds("refund")) } } }, include: { lines: true, original: { include: { lines: true } } }, orderBy: { receivedAt: "asc" }, take: limit });

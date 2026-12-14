@@ -46,6 +46,8 @@ export interface ReceiptData {
   dateTime: string;
   sale: PricedSale;
   tendered?: string;
+  /** Per-tender lines (label, amount). When present they replace the single Cash line. */
+  tenders?: Array<{ label: string; amount: string }>;
   change?: string;
   fiscal: FiscalBlock;
   /** Refund receipts reference the original sale (a refund is a cancellation of it, never an edit). */
@@ -86,7 +88,8 @@ export function renderReceiptText(r: ReceiptData): string[] {
   out.push(pad((refund ? "REFUND TOTAL " : "TOTAL ") + r.sale.currency, fmt(r.sale.total)));
   for (const t of r.sale.taxSummary) out.push(pad(`  Tax ${t.taxCode} ${fmt(t.taxRate)}%`, fmt(t.taxAmount)));
   if (refund) out.push(pad("Cash refunded", fmt(r.sale.total)));
-  if (!refund && r.tendered) out.push(pad("Cash", fmt(r.tendered)));
+  if (!refund && r.tenders) for (const t of r.tenders) out.push(pad(t.label, fmt(t.amount)));
+  else if (!refund && r.tendered) out.push(pad("Cash", fmt(r.tendered)));
   if (!refund && r.change) out.push(pad("Change", fmt(r.change)));
   out.push("-".repeat(WIDTH));
   // Never present an unacknowledged document as fiscalized.

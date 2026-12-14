@@ -22,6 +22,15 @@ export const CashPaymentSchema = z.object({
   amount: decimalStr,
 });
 
+/** Non-cash tender captured through a PaymentProvider (FRD M08). The intent must be captured on the store server before the till commits the sale. */
+export const TenderPaymentSchema = z.object({
+  method: z.enum(["momo_mtn", "momo_airtel", "card"]),
+  amount: decimalStr,
+  intentId: z.string().uuid(),
+  reference: z.string().min(1),
+});
+export const PaymentLineSchema = z.union([CashPaymentSchema, TenderPaymentSchema]);
+
 export const SaleCompletedPayloadSchema = z.object({
   saleId: z.string().uuid(),
   tillId: z.string().uuid(),
@@ -33,7 +42,7 @@ export const SaleCompletedPayloadSchema = z.object({
   subtotal: decimalStr,
   taxTotal: decimalStr,
   total: decimalStr,
-  payments: z.array(CashPaymentSchema).min(1),
+  payments: z.array(PaymentLineSchema).min(1),
   /** Till session (shift) the sale belongs to, and the credential bundle version the cashier logged in with (ADR 004). */
   sessionId: z.string().uuid().optional(),
   bundleVersion: z.string().optional(),
@@ -122,3 +131,16 @@ export interface CatalogueDelta {
 export type SessionOpenedPayload = z.infer<typeof SessionOpenedPayloadSchema>;
 export type SessionCashMovedPayload = z.infer<typeof SessionCashMovedPayloadSchema>;
 export type SessionClosedPayload = z.infer<typeof SessionClosedPayloadSchema>;
+
+export type TenderPayment = z.infer<typeof TenderPaymentSchema>;
+export type PaymentLine = z.infer<typeof PaymentLineSchema>;
+
+export interface PaymentIntentView {
+  intentId: string;
+  method: "momo_mtn" | "momo_airtel" | "card";
+  amount: string;
+  /** initiated and pending: waiting for the customer. captured: money is ours. failed/cancelled: no money. pending_reconcile: outcome unknown, NOT paid. */
+  status: "initiated" | "pending" | "captured" | "failed" | "cancelled" | "pending_reconcile";
+  reference: string | null;
+  reason: string | null;
+}

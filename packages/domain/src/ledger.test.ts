@@ -96,3 +96,24 @@ describe("goods receipt and costing", () => {
     expect(() => weightedAverageCost({ onHandQty: "1", currentCost: "1", inQty: "0", inCost: "1" })).toThrow();
   });
 });
+
+describe("split tender", () => {
+  it("settleSplit: non-cash first, cash covers the rest, change only from cash", async () => {
+    const { settleSplit } = await import("./index.js");
+    const t = { method: "momo_mtn" as const, amount: "3000", intentId: "i", reference: "R" };
+    const r = settleSplit("7700", [t], "5000", RWF);
+    expect(r.payments.map((p) => [p.method, Number(p.amount)])).toEqual([["momo_mtn", 3000], ["cash", 4700]]);
+    expect(Number(r.change)).toBe(300);
+    expect(settleSplit("3000", [t], undefined, RWF).payments).toHaveLength(1);
+    expect(() => settleSplit("3000", [t], "100", RWF)).toThrow();
+    expect(() => settleSplit("2000", [t], undefined, RWF)).toThrow(/exceed/);
+    expect(() => settleSplit("7700", [t], "4000", RWF)).toThrow(/less than/);
+  });
+  it("postSale with tenders debits the right clearing accounts and balances", async () => {
+    const d = postSale({ total: "7700", taxTotal: "183", cost: "5000", tenders: [{ method: "momo_mtn", amount: "3000" }, { method: "momo_airtel", amount: "1000" }, { method: "card", amount: "500" }, { method: "cash", amount: "3200" }] });
+    assertBalanced(d);
+    const dr = Object.fromEntries(d.lines.filter((l) => dec(l.debit).gt(0)).map((l) => [l.account, dec(l.debit).toString()]));
+    expect(dr).toMatchObject({ "1010": "3200", "1020": "4000", "1030": "500", "5000": "5000" });
+    expect(() => postSale({ total: "100", taxTotal: "0", cost: "0", tenders: [{ method: "cash", amount: "90" }] })).toThrow();
+  });
+});

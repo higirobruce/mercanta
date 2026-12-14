@@ -100,7 +100,7 @@ export class AdminController {
       fiscal: fiscalDoc(saleDoc),
       fiscalStatus: saleDoc ? "acknowledged" : "pending", // "acknowledged" only when the provider's response is stored
       lines: s.lines.map((l) => ({ lineNo: l.lineNo, sku: l.sku, name: l.name, unit: l.unit, quantity: dec(l.quantity, 6), unitPrice: dec(l.unitPrice), taxCode: l.taxCode, taxRate: dec(l.taxRate, 2), lineTotal: dec(l.lineTotal) })),
-      payments: s.payments.map((p) => ({ method: p.method, amount: dec(p.amount), tendered: dec(p.tendered), change: dec(p.change) })),
+      payments: s.payments.map((p) => ({ method: p.method, amount: dec(p.amount), tendered: dec(p.tendered), change: dec(p.change), reference: p.reference, intentId: p.intentId })),
       refunds: refunds.map((r) => ({ fiscal: fiscalDoc(docs.find((x) => x.sourceId === r.id)), id: r.id, receiptNo: r.receiptNo, total: dec4(r.total), taxTotal: dec4(r.taxTotal), occurredAt: r.occurredAt, lines: r.lines.map((l) => ({ lineNo: l.saleLineNo, quantity: l.quantity.toFixed(6), lineTotal: dec4(l.lineTotal) })) })),
       journal: entries.map((e) => ({ id: e.id, postingType: e.postingType, postedAt: e.postedAt, lines: e.lines.map((l) => ({ account: l.accountCode, debit: dec4(l.debit), credit: dec4(l.credit) })) })),
       movements: movements.map((m) => ({ id: m.id, productId: m.productId, locationId: m.locationId, quantity: dec(m.quantity, 6), type: m.movementType, occurredAt: m.occurredAt })),

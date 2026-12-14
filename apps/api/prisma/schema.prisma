@@ -149,6 +149,9 @@ model SalePayment {
   amount   Decimal @db.Decimal(18, 4)
   tendered Decimal @db.Decimal(18, 4)
   change   Decimal @db.Decimal(18, 4)
+  /// Captured payment intent behind a non-cash tender; one intent can back at most one sale payment.
+  intentId  String? @unique @map("intent_id") @db.Uuid
+  reference String?
   sale     Sale    @relation(fields: [saleId], references: [id])
   @@map("sale_payment")
 }
@@ -467,4 +470,37 @@ model AuditEvent {
   after      Json?
   @@index([entityType, entityId])
   @@map("audit_event")
+}
+
+/// A request to take money through a PaymentProvider. Status moves only along the state machine enforced by a DB trigger; terminal states never change.
+model PaymentIntent {
+  id          String   @id @db.Uuid
+  tenantId    String   @map("tenant_id") @db.Uuid
+  companyId   String   @map("company_id") @db.Uuid
+  branchId    String   @map("branch_id") @db.Uuid
+  tillId      String   @map("till_id") @db.Uuid
+  method      String
+  amount      Decimal  @db.Decimal(18, 4)
+  currency    String
+  msisdn      String?
+  status      String
+  providerRef String?  @map("provider_ref")
+  reason      String?
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz
+  expiresAt   DateTime @map("expires_at") @db.Timestamptz
+  @@unique([method, providerRef])
+  @@index([status])
+  @@map("payment_intent")
+}
+
+model PaymentEvent {
+  id         String   @id @db.Uuid
+  intentId   String   @map("intent_id") @db.Uuid
+  at         DateTime @default(now()) @db.Timestamptz
+  fromStatus String?  @map("from_status")
+  toStatus   String   @map("to_status")
+  detail     Json?
+  @@index([intentId])
+  @@map("payment_event")
 }

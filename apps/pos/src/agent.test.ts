@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { EscPosPrinterSimulator } from "@mercanta/hardware";
 import { generateSigningKey, hashPin, signBundle, type BundleCashier } from "@mercanta/auth";
 import type { CatalogueDelta, EventBatchResult, TillEvent } from "@mercanta/contracts";
-import { SaleBlockedError, StockRefusedError, TillAgent } from "./agent.js";
+import { PaymentNotCapturedError, PaymentOfflineError, SaleBlockedError, StockRefusedError, TillAgent } from "./agent.js";
 import { LocalStore } from "./store.js";
 
 const TILL = "01900000-0000-7000-8000-0000000000a1";
@@ -39,10 +39,23 @@ class FakeApi {
     { id: "c-sam", name: "Sam", role: "supervisor", active: true, pin: hashPin("2222") },
     { id: "c-mary", name: "Mary", role: "manager", active: true, pin: hashPin("3333") },
   ];
+  intents = new Map<string, { intentId: string; method: string; amount: string; status: string; reference: string | null; reason: string | null }>();
   fetch: typeof fetch = async (input, init) => {
     const url = String(input);
     this.calls.push(url);
     if (this.down) throw new Error("ECONNREFUSED");
+    const pm = /\/payments(?:\/([^/]+))?(\/cancel)?$/.exec(url);
+    if (pm) {
+      if (init?.method === "POST" && !pm[1]) {
+        const b = JSON.parse(String(init.body)) as { intentId: string; method: string; amount: string };
+        const v = { intentId: b.intentId, method: b.method, amount: b.amount, status: "pending", reference: null, reason: null };
+        this.intents.set(b.intentId, v);
+        return new Response(JSON.stringify(v), { status: 201 });
+      }
+      const v = this.intents.get(pm[1]!)!;
+      if (pm[2]) v.status = "cancelled";
+      return new Response(JSON.stringify(v), { status: 200 });
+    }
     if (url.includes("/credentials")) {
       const t = this.now();
       return new Response(JSON.stringify(signBundle({ tillId: TILL, issuedAt: new Date(t).toISOString(), validUntil: new Date(t + 72 * 3_600_000).toISOString(), cashiers: this.cashiers }, this.key.privateKeyPem)), { status: 200 });
@@ -412,5 +425,44 @@ describe("cashier login, sessions and approvals (ADR 004)", () => {
     expect(store.eventsOfType("sale.refunded")).toHaveLength(0); // nothing committed by the failed attempts
     const r = await agent.refund({ seq: sale.seq, lines: [{ lineNo: 1, quantity: "1" }], approver: { id: "c-mary", pin: "3333" } });
     expect(JSON.parse(store.getEvent(r.seq)!.payload)).toMatchObject({ approvedBy: "c-mary", cashierId: "c-alice" });
+  });
+});
+
+describe("non-cash tenders (ADR 015)", () => {
+  const rice = "2990000000011";
+  async function ready() {
+    const api = new FakeApi();
+    const t = mk(api, undefined, { requireLogin: true });
+    await t.agent.syncNow();
+    t.agent.login("c-alice", "1111");
+    t.agent.openSession("10000");
+    return { api, ...t };
+  }
+
+  it("split sale: captured MoMo plus cash; expected cash counts only the cash; receipt lists each tender", async () => {
+    const { api, agent, printer } = await ready();
+    const i = await agent.startPayment({ method: "momo_mtn", amount: "4000", msisdn: "250788123456" });
+    api.intents.get(i.intentId)!.status = "captured"; api.intents.get(i.intentId)!.reference = "MTN-1";
+    const r = await agent.sell({ lines: [{ barcode: rice, quantity: "1" }], intentIds: [i.intentId], tendered: "3000" });
+    expect(r.total).toBe("6500.0000");
+    expect(Number(r.change)).toBe(500); // cash tendered 3000 against 2500 owed
+    const text = printer.jobs[0]!.lines.join("\n");
+    expect(text).toContain("MTN MoMo");
+    expect(Number(agent.expectedCash())).toBe(12500); // 10000 float + 2500 cash share; MoMo never enters the drawer
+  });
+
+  it("offline: mobile money is refused with a clear message and nothing is committed", async () => {
+    const { api, agent, store } = await ready();
+    api.down = true;
+    await expect(agent.startPayment({ method: "card", amount: "1000" })).rejects.toBeInstanceOf(PaymentOfflineError);
+    expect(store.listEvents().filter((e) => e.eventType === "sale.completed")).toHaveLength(0);
+  });
+
+  it("a payment that is not captured never completes the sale", async () => {
+    const { api, agent, store } = await ready();
+    const i = await agent.startPayment({ method: "momo_mtn", amount: "6500", msisdn: "250788123456" });
+    api.intents.get(i.intentId)!.status = "pending_reconcile";
+    await expect(agent.sell({ lines: [{ barcode: rice, quantity: "1" }], intentIds: [i.intentId] })).rejects.toBeInstanceOf(PaymentNotCapturedError);
+    expect(store.listEvents().filter((e) => e.eventType === "sale.completed")).toHaveLength(0);
   });
 });

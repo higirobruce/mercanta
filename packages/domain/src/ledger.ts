@@ -4,6 +4,8 @@ import { DecimalInput, dec, moneyString } from "./money.js";
 /** Default chart of accounts (docs/02-schema-spec.md §5). Codes are stable identifiers; names are configuration in the database. */
 export const ACCOUNTS = {
   CASH: "1010",
+  MOBILE_MONEY_CLEARING: "1020",
+  CARD_CLEARING: "1030",
   INVENTORY: "1300",
   GRNI: "2000",
   VAT_PAYABLE: "2100",
@@ -53,12 +55,24 @@ export function assertBalanced(entry: JournalDraft): void {
 }
 
 /** Sale: Dr Cash (total), Cr Revenue (net of VAT), Cr VAT payable; Dr COGS, Cr Inventory at cost. */
-export function postSale(input: { total: DecimalInput; taxTotal: DecimalInput; cost: DecimalInput }): JournalDraft {
+export type TenderMethod = "cash" | "momo_mtn" | "momo_airtel" | "card";
+const TENDER_ACCOUNT: Record<TenderMethod, string> = { cash: ACCOUNTS.CASH, momo_mtn: ACCOUNTS.MOBILE_MONEY_CLEARING, momo_airtel: ACCOUNTS.MOBILE_MONEY_CLEARING, card: ACCOUNTS.CARD_CLEARING };
+
+/** Sale: Dr tender accounts (cash / mobile-money clearing / card clearing; default all cash), Cr Revenue (net of VAT), Cr VAT payable; Dr COGS, Cr Inventory at cost. */
+export function postSale(input: { total: DecimalInput; taxTotal: DecimalInput; cost: DecimalInput; tenders?: Array<{ method: TenderMethod; amount: DecimalInput }> }): JournalDraft {
   const total = dec(input.total);
   const tax = dec(input.taxTotal);
   const cost = dec(input.cost);
+  let debit: JournalLineDraft[];
+  if (input.tenders) {
+    const sum = input.tenders.reduce((a, t) => a.plus(dec(t.amount)), D0);
+    if (!sum.eq(total)) throw new Error(`Tenders ${sum} do not equal sale total ${total}`);
+    const byAcct = new Map<string, Decimal>();
+    for (const t of input.tenders) byAcct.set(TENDER_ACCOUNT[t.method], (byAcct.get(TENDER_ACCOUNT[t.method]) ?? D0).plus(dec(t.amount)));
+    debit = [...byAcct.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([acct, amt]) => line(acct, amt, D0));
+  } else debit = [line(ACCOUNTS.CASH, total, D0)];
   return compact("sale", [
-    line(ACCOUNTS.CASH, total, D0),
+    ...debit,
     line(ACCOUNTS.SALES_REVENUE, D0, total.minus(tax)),
     line(ACCOUNTS.VAT_PAYABLE, D0, tax),
     line(ACCOUNTS.COGS, cost, D0),

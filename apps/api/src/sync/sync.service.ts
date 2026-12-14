@@ -89,6 +89,11 @@ export class SyncService {
       );
       return { idempotencyKey: ev.idempotencyKey, outcome: "accepted", ...(flags.length ? { flags } : {}) };
     } catch (e) {
+      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002" && /intent/.test(JSON.stringify(e.meta ?? {}))) {
+        // A concurrent sale took the same payment intent first: this one is a conflict, not a replay.
+        await this.deadLetter(till.id, "INVALID_EVENT", { idempotencyKey: ev.idempotencyKey, code: "PAYMENT_REUSED" });
+        return { idempotencyKey: ev.idempotencyKey, outcome: "rejected", error: { code: "PAYMENT_REUSED", detail: "payment intent already backs another sale" } };
+      }
       if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002") {
         return { idempotencyKey: ev.idempotencyKey, outcome: "duplicate" };
       }
@@ -103,6 +108,16 @@ export class SyncService {
 
   private async acceptSale(tx: Prisma.TransactionClient, till: TillRow, ev: Extract<TillEvent, { eventType: "sale.completed" }>): Promise<string[]> {
     const p = ev.payload;
+    // Tenders must add up to the sale total (a tampered or buggy till is rejected, not posted), and each non-cash tender must be backed by a captured intent.
+    const tenderSum = p.payments.reduce((a, m) => a.plus(m.amount), new Prisma.Decimal(0));
+    if (!tenderSum.eq(p.total)) throw new BusinessReject("PAYMENT_TOTAL_MISMATCH", `payments ${tenderSum.toFixed(4)} != total ${p.total}`);
+    const unverified: string[] = [];
+    for (const m of p.payments) {
+      if (m.method === "cash") continue;
+      if (await tx.salePayment.findUnique({ where: { intentId: m.intentId } })) throw new BusinessReject("PAYMENT_REUSED", `payment intent ${m.intentId} already backs another sale`);
+      const intent = await tx.paymentIntent.findUnique({ where: { id: m.intentId } });
+      if (!intent || intent.companyId !== till.companyId || intent.status !== "captured" || intent.method !== m.method || !intent.amount.eq(m.amount) || intent.providerRef !== m.reference) unverified.push(m.intentId);
+    }
     const products = await tx.product.findMany({ where: { id: { in: p.lines.map((l) => l.productId) } } });
     const info = new Map(products.map((x) => [x.id, { stocked: x.isStocked, cost: x.unitCost, track: x.trackExpiry }]));
     await tx.sale.create({
@@ -113,7 +128,7 @@ export class SyncService {
         occurredAt: new Date(ev.occurredAt), currency: p.currency,
         subtotal: p.subtotal, taxTotal: p.taxTotal, total: p.total, flags: [],
         lines: { create: p.lines.map((l) => ({ id: uuidv7(), lineNo: l.lineNo, productId: l.productId, sku: l.sku, name: l.name, unit: l.unit, quantity: l.quantity, unitPrice: l.unitPrice, taxCode: l.taxCode, taxRate: l.taxRate, lineTotal: l.lineTotal })) },
-        payments: { create: p.payments.map((m) => ({ id: uuidv7(), method: m.method, amount: m.amount, tendered: m.tendered, change: m.change })) },
+        payments: { create: p.payments.map((m) => (m.method === "cash" ? { id: uuidv7(), method: m.method, amount: m.amount, tendered: m.tendered, change: m.change } : { id: uuidv7(), method: m.method, amount: m.amount, tendered: m.amount, change: "0", intentId: m.intentId, reference: m.reference })) },
       },
     });
     const oversold: string[] = [];
@@ -140,13 +155,18 @@ export class SyncService {
         SELECT COALESCE(SUM(quantity),0) AS quantity FROM stock_movement WHERE product_id = ${l.productId}::uuid AND location_id = ${till.locationId}::uuid`;
       if (bal[0] && bal[0].quantity.lt(0)) oversold.push(l.productId);
     }
-    await postJournal(tx, till, postSale({ total: p.total, taxTotal: p.taxTotal, cost: costOf(costLines) }), { type: "sale", id: p.saleId }, new Date(ev.occurredAt));
+    await postJournal(tx, till, postSale({ total: p.total, taxTotal: p.taxTotal, cost: costOf(costLines), tenders: p.payments.map((m) => ({ method: m.method, amount: m.amount })) }), { type: "sale", id: p.saleId }, new Date(ev.occurredAt));
     await tx.stockReservation.updateMany({ where: { saleId: p.saleId, consumedAt: null }, data: { consumedAt: new Date() } });
     await tx.outboxEvent.create({ data: { id: uuidv7(), aggregate: "sale", eventType: "sale.accepted", payload: { saleId: p.saleId } } });
     if (oversold.length) {
       await tx.syncConflict.create({ data: { id: uuidv7(), tillId: till.id, kind: "OVERSOLD", details: { saleId: p.saleId, productIds: oversold } } });
     }
     const flags = oversold.length ? ["OVERSOLD"] : [];
+    if (unverified.length) {
+      // The goods have left: accept the sale but make a human look at a payment we cannot confirm as captured.
+      await tx.syncConflict.create({ data: { id: uuidv7(), tillId: till.id, kind: "PAYMENT_UNVERIFIED", details: { saleId: p.saleId, intentIds: unverified } } });
+      flags.push("PAYMENT_UNVERIFIED");
+    }
     if (await this.revokedBefore(tx, till, p.cashierId, new Date(ev.occurredAt), { saleId: p.saleId })) flags.push("REVOKED_CREDENTIAL");
     return flags;
   }

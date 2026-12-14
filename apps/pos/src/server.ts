@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, normalize } from "node:path";
 import { EscPosPrinterSimulator } from "@mercanta/hardware";
-import { AuthError, NotFoundError, SaleBlockedError, StockRefusedError, TillAgent } from "./agent.js";
+import { AuthError, PaymentNotCapturedError, PaymentOfflineError, NotFoundError, SaleBlockedError, StockRefusedError, TillAgent } from "./agent.js";
 import { LocalStore } from "./store.js";
 
 const MIME: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".json": "application/json" };
@@ -28,6 +28,9 @@ export function startTillServer(opts: { port: number; agent: TillAgent; printer:
       if (url.pathname === "/api/search") return send(res, 200, agent.o.store.search(url.searchParams.get("q") ?? ""));
       if (url.pathname === "/api/sales" && req.method === "GET") return send(res, 200, agent.recentSales());
       if (url.pathname === "/api/sale" && req.method === "POST") return send(res, 201, await agent.sell(await readBody(req)));
+      if (url.pathname === "/api/payment" && req.method === "POST") return send(res, 201, await agent.startPayment(await readBody(req)));
+      if (url.pathname.startsWith("/api/payment/") && url.pathname.endsWith("/cancel") && req.method === "POST") return send(res, 200, await agent.cancelPayment(url.pathname.split("/")[3]!));
+      if (url.pathname.startsWith("/api/payment/")) return send(res, 200, await agent.paymentStatus(url.pathname.split("/")[3]!));
       if (url.pathname.startsWith("/api/refundable/")) return send(res, 200, agent.refundable(Number(url.pathname.split("/").pop())));
       if (url.pathname === "/api/refund" && req.method === "POST") return send(res, 201, await agent.refund(await readBody(req)));
       if (url.pathname.startsWith("/api/reprint/") && req.method === "POST") { await agent.reprint(Number(url.pathname.split("/").pop())); return send(res, 200, { ok: true }); }
@@ -56,6 +59,8 @@ export function startTillServer(opts: { port: number; agent: TillAgent; printer:
     } catch (e) {
       if (e instanceof SaleBlockedError) return send(res, 409, { code: "SALE_BLOCKED", reason: e.reason, message: e.message });
       if (e instanceof StockRefusedError) return send(res, 409, { code: e.code, items: e.items, message: e.message });
+      if (e instanceof PaymentOfflineError) return send(res, 409, { code: "PAYMENT_OFFLINE", message: e.message });
+      if (e instanceof PaymentNotCapturedError) return send(res, 409, { code: "PAYMENT_NOT_CAPTURED", status: e.status, message: e.message });
       if (e instanceof AuthError) return send(res, e.code === "NOT_ALLOWED" ? 403 : 401, { code: e.code, message: e.message, ...e.extra });
       if (e instanceof NotFoundError) return send(res, 404, { code: "NOT_FOUND", message: e.message });
       send(res, 400, { code: "BAD_REQUEST", message: e instanceof Error ? e.message : String(e) });

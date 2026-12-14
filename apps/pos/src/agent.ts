@@ -1,8 +1,8 @@
 import type { FiscalDocLines } from "@mercanta/hardware";
-import type { CatalogueDelta, EventBatchResult, SaleCompletedPayload, SaleRefundedPayload, StockSnapshot, TillEvent } from "@mercanta/contracts";
+import type { CatalogueDelta, EventBatchResult, PaymentIntentView, SaleCompletedPayload, SaleRefundedPayload, StockSnapshot, TillEvent } from "@mercanta/contracts";
 import { Decimal } from "decimal.js";
 import { afterFailure, isLocked, roleRank, verifyBundle, verifyPin, type BundleCashier, type Role, type SignedBundle } from "@mercanta/auth";
-import { RWF, canSell, dec, idempotencyKey, priceRefund, priceSale, qtyString, settleCash, uuidv7, windowStatus, FISCAL_WINDOW, OPERATIONAL_WINDOW, type CatalogueItem, type WindowConfig } from "@mercanta/domain";
+import { RWF, canSell, dec, idempotencyKey, priceRefund, priceSale, qtyString, settleCash, settleSplit, uuidv7, windowStatus, FISCAL_WINDOW, OPERATIONAL_WINDOW, type CatalogueItem, type WindowConfig } from "@mercanta/domain";
 import { fiscalLines, printReceipt, type PrinterAdapter, type ReceiptData } from "@mercanta/hardware";
 import { LocalStore, type CatalogueRow } from "./store.js";
 
@@ -10,6 +10,15 @@ export class SaleBlockedError extends Error {
   constructor(public reason: string) { super(`Sale blocked: ${reason}`); }
 }
 export class NotFoundError extends Error {}
+/** Non-cash payments need the store server (ADR 015): offline the till offers cash only. */
+export class PaymentOfflineError extends Error {
+  constructor() { super("Mobile money and card need the store server. Take cash, or wait until the connection is back."); }
+}
+/** The payment is not in a state that allows the sale to complete. */
+export class PaymentNotCapturedError extends Error {
+  constructor(public intentId: string, public status: string) { super(`Payment ${intentId} is ${status}, not captured. Do not complete the sale.`); }
+}
+const TENDER_LABEL: Record<string, string> = { cash: "Cash", momo_mtn: "MTN MoMo", momo_airtel: "Airtel Money", card: "Card" };
 /** Login, session and approval failures. `code` is stable for the UI. */
 export class AuthError extends Error {
   constructor(public code: "LOGIN_REQUIRED" | "SESSION_REQUIRED" | "NO_CREDENTIALS" | "CREDENTIALS_STALE" | "BAD_PIN" | "LOCKED" | "UNKNOWN_USER" | "INACTIVE" | "APPROVAL_REQUIRED" | "NOT_ALLOWED" | "SESSION_OPEN" | "KEY_MISMATCH", message: string, public extra: Record<string, unknown> = {}) { super(message); }
@@ -43,7 +52,13 @@ export interface AgentOptions {
 }
 
 export interface RefundInput { seq: number; lines: Array<{ lineNo: number; quantity: string }>; /** Supervisor or manager approving with their own PIN (required when logins are required). */ approver?: { id: string; pin: string } }
-export interface CartInput { lines: Array<{ barcode?: string; sku?: string; quantity: string }>; tendered: string }
+export interface CartInput {
+  lines: Array<{ barcode?: string; sku?: string; quantity: string }>;
+  /** Cash handed over. May be omitted/"0" when captured non-cash tenders cover the whole total. */
+  tendered?: string;
+  /** Intents already captured through `startPayment`; the server is asked again before the sale commits. */
+  intentIds?: string[];
+}
 
 export class TillAgent {
   readonly o: Required<Omit<AgentOptions, "operationalWindow" | "fiscalWindow">> & Pick<AgentOptions, "operationalWindow" | "fiscalWindow">;
@@ -103,6 +118,27 @@ export class TillAgent {
     const raw = this.o.store.getMeta("current_session");
     return raw ? (JSON.parse(raw) as TillSessionState) : null; // "" (closed) is falsy
   }
+  /** Non-cash payments: online only. Returns the server's view of the intent. */
+  private async paymentCall<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+    if (!this.networkUp) throw new PaymentOfflineError();
+    let res: Response;
+    try {
+      res = await this.o.fetchFn(`${this.o.apiBase}/sync/terminals/${this.o.tillId}${path}`, {
+        method, headers: { authorization: `Bearer ${this.o.deviceToken}`, "content-type": "application/json" }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+    } catch { throw new PaymentOfflineError(); }
+    const json = (await res.json().catch(() => ({}))) as T & { message?: string };
+    if (!res.ok) throw new Error(json.message ?? `Payment request failed (${res.status})`);
+    return json;
+  }
+
+  async startPayment(input: { method: PaymentIntentView["method"]; amount: string; msisdn?: string; intentId?: string }): Promise<PaymentIntentView> {
+    this.requireSession();
+    return this.paymentCall<PaymentIntentView>("POST", "/payments", { intentId: input.intentId ?? uuidv7(this.now), method: input.method, amount: input.amount, ...(input.msisdn ? { msisdn: input.msisdn } : {}) });
+  }
+  paymentStatus(intentId: string) { return this.paymentCall<PaymentIntentView>("GET", `/payments/${intentId}`); }
+  cancelPayment(intentId: string) { return this.paymentCall<PaymentIntentView>("POST", `/payments/${intentId}/cancel`, {}); }
+
   private requireSession(): { cashierId: string; session: TillSessionState | null } {
     if (!this.o.requireLogin) return { cashierId: this.o.cashierId, session: this.currentSession() };
     if (!this.cur) throw new AuthError("LOGIN_REQUIRED", "Log in first");
@@ -133,9 +169,9 @@ export class TillAgent {
     if (!s) throw new AuthError("SESSION_REQUIRED", "No open session");
     let exp = new Decimal(s.openingFloat);
     for (const e of this.o.store.listEvents(100000)) {
-      const p = JSON.parse(e.payload) as { sessionId?: string; payments?: Array<{ amount: string }>; total?: string; direction?: string; amount?: string };
+      const p = JSON.parse(e.payload) as { sessionId?: string; payments?: Array<{ method?: string; amount: string }>; total?: string; direction?: string; amount?: string };
       if (p.sessionId !== s.sessionId) continue;
-      if (e.eventType === "sale.completed") exp = exp.plus(p.payments![0]!.amount);
+      if (e.eventType === "sale.completed") { for (const x of p.payments ?? []) if (!x.method || x.method === "cash") exp = exp.plus(x.amount); }
       else if (e.eventType === "sale.refunded") exp = exp.minus(p.total!);
       else if (e.eventType === "session.cash_moved") exp = p.direction === "in" ? exp.plus(p.amount!) : exp.minus(p.amount!);
     }
@@ -231,7 +267,16 @@ export class TillAgent {
     });
     const { cashierId, session } = this.requireSession();
     const priced = priceSale(cart, RWF);
-    const pay = settleCash(priced.total, input.tendered, RWF);
+    const verified: PaymentIntentView[] = [];
+    for (const id of input.intentIds ?? []) {
+      const v = await this.paymentCall<PaymentIntentView>("GET", `/payments/${id}`);
+      if (v.status !== "captured" || !v.reference) throw new PaymentNotCapturedError(id, v.status);
+      verified.push(v);
+    }
+    const settled = verified.length === 0
+      ? { payments: [settleCash(priced.total, input.tendered ?? "0", RWF)], change: "" }
+      : settleSplit(priced.total, verified.map((v) => ({ method: v.method, amount: v.amount, intentId: v.intentId, reference: v.reference ?? "" })), input.tendered, RWF);
+    const change = verified.length === 0 ? (settled.payments[0] as { change: string }).change : settled.change;
     const occurredAt = new Date(this.now).toISOString();
     const saleId = uuidv7(this.now);
     await this.ensureStock(saleId, priced.lines.map((l) => ({ productId: l.productId, sku: l.sku, name: l.name, unit: l.unit, quantity: l.quantity })));
@@ -239,7 +284,7 @@ export class TillAgent {
     const seq = this.o.store.commitSale((seq) => {
       payload = {
         saleId, tillId: this.o.tillId, cashierId, ...(session ? { sessionId: session.sessionId, bundleVersion: session.bundleVersion } : {}), receiptNo: `${this.o.tillId.slice(-2).toUpperCase()}-${String(seq).padStart(6, "0")}`, currency: priced.currency,
-        lines: priced.lines, taxSummary: priced.taxSummary, subtotal: priced.subtotal, taxTotal: priced.taxTotal, total: priced.total, payments: [pay],
+        lines: priced.lines, taxSummary: priced.taxSummary, subtotal: priced.subtotal, taxTotal: priced.taxTotal, total: priced.total, payments: settled.payments,
       };
       return { eventId: uuidv7(this.now), payload, occurredAt };
     }, occurredAt);
@@ -254,7 +299,7 @@ export class TillAgent {
       // printed stays false; the cashier can reprint from the sales list
     }
     void this.syncNow();
-    return { seq, receiptNo: payload.receiptNo, total: payload.total, change: pay.change, printed, receipt };
+    return { seq, receiptNo: payload.receiptNo, total: payload.total, change, printed, receipt };
   }
 
   /**
@@ -363,11 +408,13 @@ export class TillAgent {
   }
 
   private receiptFor(p: SaleCompletedPayload, occurredAt: string, seq: number): ReceiptData {
-    const pay = p.payments[0]!;
+    const cash = p.payments.find((x) => x.method === "cash") as { tendered: string; change: string } | undefined;
+    const split = p.payments.some((x) => x.method !== "cash");
     return {
       storeName: this.o.storeName, receiptNo: p.receiptNo, tillId: p.tillId, cashierId: p.cashierId, dateTime: occurredAt.replace("T", " ").slice(0, 16),
       sale: { currency: p.currency, lines: p.lines, taxSummary: p.taxSummary, subtotal: p.subtotal, taxTotal: p.taxTotal, total: p.total },
-      tendered: pay.tendered, change: pay.change,
+      tendered: cash?.tendered ?? p.total, change: cash?.change ?? "0.0000",
+      ...(split ? { tenders: p.payments.map((x) => ({ label: TENDER_LABEL[x.method] ?? x.method, amount: x.amount })) } : {}),
       fiscal: this.fiscalBlock(seq),
     };
   }

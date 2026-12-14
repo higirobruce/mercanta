@@ -165,3 +165,29 @@ export function settleCash(total: DecimalInput, tendered: DecimalInput, currency
   if (t.lt(tot)) throw new Error("Tendered amount is less than total");
   return { method: "cash", tendered: moneyString(t), change: moneyString(t.minus(tot)), amount: moneyString(tot) };
 }
+
+export interface TenderInput { method: "momo_mtn" | "momo_airtel" | "card"; amount: DecimalInput; intentId: string; reference: string }
+export interface TenderPaymentLine { method: "momo_mtn" | "momo_airtel" | "card"; amount: string; intentId: string; reference: string }
+
+/**
+ * Split tender: captured non-cash tenders first, cash covers the remainder (change from cash only).
+ * Non-cash may not exceed the total (no cash-back on mobile money). Cash tendered must cover the remainder; when nothing remains no cash line exists.
+ */
+export function settleSplit(total: DecimalInput, tenders: TenderInput[], cashTendered: DecimalInput | undefined, currency: Currency): { payments: Array<TenderPaymentLine | CashPayment>; change: string } {
+  const tot = dec(total);
+  let non = new Decimal(0);
+  const lines: TenderPaymentLine[] = tenders.map((t) => {
+    const a = roundMoney(t.amount, currency);
+    if (!a.gt(0)) throw new Error("Tender amount must be positive");
+    non = non.plus(a);
+    return { method: t.method, amount: moneyString(a), intentId: t.intentId, reference: t.reference };
+  });
+  if (non.gt(tot)) throw new Error("Non-cash tenders exceed the total");
+  const remaining = tot.minus(non);
+  if (remaining.isZero()) {
+    if (cashTendered !== undefined && !dec(cashTendered).isZero()) throw new Error("Cash given although the sale is fully paid by other tenders");
+    return { payments: lines, change: moneyString(new Decimal(0)) };
+  }
+  const cash = settleCash(remaining, cashTendered ?? "0", currency);
+  return { payments: [...lines, cash], change: cash.change };
+}

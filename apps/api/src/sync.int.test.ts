@@ -42,7 +42,7 @@ afterAll(async () => {
   await prisma.$disconnect();
 });
 beforeEach(async () => {
-  await prisma.$executeRawUnsafe(`TRUNCATE audit_event, stocktake_line, stocktake, goods_receipt_line, goods_receipt, batch, supplier, till_cash_movement, till_session_close, till_session, cashier, fiscal_document, journal_line, journal_entry, sale_refund_line, sale_refund, stock_reservation, sale, sale_line, sale_payment, stock_movement, outbox_event, sync_conflict, barcode, product, till, tax_category, location, branch, company, tenant CASCADE`);
+  await prisma.$executeRawUnsafe(`TRUNCATE payment_event, payment_intent, audit_event, stocktake_line, stocktake, goods_receipt_line, goods_receipt, batch, supplier, till_cash_movement, till_session_close, till_session, cashier, fiscal_document, journal_line, journal_entry, sale_refund_line, sale_refund, stock_reservation, sale, sale_line, sale_payment, stock_movement, outbox_event, sync_conflict, barcode, product, till, tax_category, location, branch, company, tenant CASCADE`);
   await seedDemo(prisma);
 });
 
