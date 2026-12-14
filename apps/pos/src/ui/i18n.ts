@@ -3,6 +3,8 @@ type Dict = Record<string, string>;
 // Every user-visible string goes through t() (FRD M01-R06). Kinyarwanda/French strings are first drafts for review by a native speaker.
 const dict: Record<Lang, Dict> = {
   en: {
+    PAYMENT_OFFLINE: "Offline: cash only. Mobile money and card need the store server.", amount: "Amount", phone: "Phone number", sendRequest: "Send request", cancel: "Cancel", dismiss: "Dismiss", balanceDue: "Balance due",
+    pay_initiated: "Sending...", pay_pending: "Waiting for customer", pay_captured: "Paid", pay_failed: "Declined", pay_cancelled: "Cancelled", pay_pending_reconcile: "NOT CONFIRMED", pay_unknown_hint: "Not paid. Do not release goods. A supervisor will reconcile this payment.",
     scan: "Scan barcode or type SKU", add: "Add", total: "TOTAL", tendered: "Cash received", payCash: "Pay cash", change: "Change", newSale: "New sale",
     empty: "Scan an item to start", online: "Online", offline: "Offline", pending: "Pending sync", opWindow: "Operational window", fiscalWindow: "Fiscal window",
     blocked: "Sales are blocked", unknown: "Unknown item", receipt: "Receipt", printed: "Receipt printed", notPrinted: "Printer unavailable - sale saved, reprint from list",
@@ -13,6 +15,8 @@ const dict: Record<Lang, Dict> = {
     FISCAL_WINDOW_EXPIRED: "Fiscal window (24 h) expired. Normal sales are blocked until the till reconnects.",
   },
   rw: {
+    PAYMENT_OFFLINE: "Nta murongo: amafaranga mu ntoki gusa. MoMo na karita bikenera seriveri.", amount: "Amafaranga", phone: "Numero ya telefone", sendRequest: "Ohereza ubusabe", cancel: "Hagarika", dismiss: "Ihisha", balanceDue: "Asigaye",
+    pay_initiated: "Biraboherezwa...", pay_pending: "Dutegereje umukiriya", pay_captured: "Yishyuwe", pay_failed: "Byanze", pay_cancelled: "Byahagaritswe", pay_pending_reconcile: "NTIBYEMEJWE", pay_unknown_hint: "Ntiyishyuwe. Ntugatange ibicuruzwa. Umugenzuzi azabisuzuma.",
     scan: "Sikana barikodi cyangwa andika SKU", add: "Ongeraho", total: "AMAFARANGA YOSE", tendered: "Amafaranga yakiriwe", payCash: "Ishyura mu ntoki", change: "Ibiguzi bisigaye", newSale: "Igurisha rishya",
     empty: "Sikana igicuruzwa utangire", online: "Ihujwe", offline: "Ntihujwe", pending: "Bitegereje guhuzwa", opWindow: "Igihe cyo gukora nta murongo", fiscalWindow: "Igihe cya fiscal",
     blocked: "Igurisha ryarahagaritswe", unknown: "Igicuruzwa kitazwi", receipt: "Inyemezabwishyu", printed: "Inyemezabwishyu yacapwe", notPrinted: "Printer ntiboneka - igurisha ryabitswe",
@@ -23,6 +27,8 @@ const dict: Record<Lang, Dict> = {
     FISCAL_WINDOW_EXPIRED: "Igihe cya fiscal (amasaha 24) cyarangiye. Igurisha ryarahagaritswe kugeza uhuje.",
   },
   fr: {
+    PAYMENT_OFFLINE: "Hors ligne : espèces uniquement. Mobile money et carte nécessitent le serveur du magasin.", amount: "Montant", phone: "Numéro de téléphone", sendRequest: "Envoyer la demande", cancel: "Annuler", dismiss: "Fermer", balanceDue: "Reste à payer",
+    pay_initiated: "Envoi...", pay_pending: "En attente du client", pay_captured: "Payé", pay_failed: "Refusé", pay_cancelled: "Annulé", pay_pending_reconcile: "NON CONFIRMÉ", pay_unknown_hint: "Non payé. Ne remettez pas la marchandise. Un superviseur rapprochera ce paiement.",
     scan: "Scanner le code-barres ou saisir le SKU", add: "Ajouter", total: "TOTAL", tendered: "Espèces reçues", payCash: "Payer en espèces", change: "Monnaie", newSale: "Nouvelle vente",
     empty: "Scannez un article pour commencer", online: "En ligne", offline: "Hors ligne", pending: "En attente de synchro", opWindow: "Fenêtre opérationnelle", fiscalWindow: "Fenêtre fiscale",
     blocked: "Ventes bloquées", unknown: "Article inconnu", receipt: "Reçu", printed: "Reçu imprimé", notPrinted: "Imprimante indisponible - vente enregistrée, réimprimer depuis la liste",

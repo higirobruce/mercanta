@@ -182,6 +182,37 @@ test("the last unit is sold once; the second attempt is refused with a clear mes
   await page.getByTestId("open-session").click();
   await expect(page.getByTestId("who")).toContainText("Alice");
   const LAST = ean13("299" + String(0x101 + 17).padStart(9, "0")); // 18th demo product: LAST-ONE
+  // Payments (Slice 6): a full mobile-money sale (simulated gateway), then a request that hangs and is cancelled; no sale is created for the second.
+  const psim = (body: object) => fetch(`${API}/admin/payments/sim`, { method: "POST", headers: { ...admin, "content-type": "application/json" }, body: JSON.stringify(body) });
+  await psim({ method: "momo_mtn", behaviour: "approve", down: false });
+  await page.getByTestId("scan").fill(SODA);
+  await page.getByTestId("add").click();
+  await page.getByTestId("tender-momo_mtn").click();
+  await page.getByTestId("tender-phone").fill("250788123456");
+  await page.getByTestId("tender-send").click();
+  await expect(page.getByTestId("intent-captured")).toBeVisible({ timeout: 15_000 });
+  await page.getByTestId("pay-cash").click();
+  await expect(page.getByTestId("done")).toBeVisible();
+  expect(((await (await fetch(`${AGENT}/sim/printer`)).json()).jobs.at(-1).lines as string[]).join("\n")).toContain("MTN MoMo");
+  await page.getByRole("button", { name: "New sale" }).click();
+  await psim({ method: "momo_mtn", behaviour: "hang" });
+  await page.getByTestId("scan").fill(SODA);
+  await page.getByTestId("add").click();
+  await page.getByTestId("tender-momo_mtn").click();
+  await page.getByTestId("tender-phone").fill("250788123456");
+  await page.getByTestId("tender-send").click();
+  await expect(page.getByTestId("intent-pending")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId("pay-cash")).toBeDisabled(); // cannot finish while the answer is unknown
+  await page.getByTestId("intent-cancel").click();
+  await expect(page.getByTestId("intent-cancelled")).toBeVisible();
+  await psim({ method: "momo_mtn", behaviour: "approve" });
+  await page.getByTestId("scan").fill(SODA); // leave the cart; the cancelled intent is dismissed by the next sale
+  await expect.poll(async () => (await adminGet("/admin/sales")).length, { timeout: 15_000 }).toBe(3); // rice + soda + fiscal-outage soda from test 1, plus the MoMo sale
+  await page.goto("http://localhost:3101/payments");
+  await expect(page.getByTestId("payments-all")).toContainText("captured");
+  await expect(page.getByTestId("payments-all")).toContainText("cancelled");
+  await page.goto(`${AGENT}/`);
+
   for (const attempt of [1, 2]) {
     await page.getByTestId("scan").fill(LAST);
     await page.getByTestId("add").click();
@@ -204,5 +235,5 @@ test("the last unit is sold once; the second attempt is refused with a clear mes
   const tb = await adminGet("/admin/trial-balance");
   expect(tb.balanced).toBe(true);
   expect(tb.rows.find((r: { code: string }) => r.code === "5200").balance).toBe("100.0000");
-  await expect.poll(async () => (await adminGet("/admin/sales")).length, { timeout: 15_000 }).toBe(3); // rice + soda from the first test, plus this one
+  await expect.poll(async () => (await adminGet("/admin/sales")).length, { timeout: 15_000 }).toBe(4); // rice + soda from the first test, plus this one (counted above, with the MoMo sale)
 });

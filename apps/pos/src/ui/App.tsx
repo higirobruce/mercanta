@@ -26,6 +26,11 @@ export function App() {
   const [cart, setCart] = useState<CartLine[]>([]);
   const [code, setCode] = useState("");
   const [tendered, setTendered] = useState("");
+  type Intent = { intentId: string; method: string; amount: string; status: string; reference: string | null; reason: string | null };
+  const [intents, setIntents] = useState<Intent[]>([]);
+  const [tenderMethod, setTenderMethod] = useState<string | null>(null);
+  const [tenderAmt, setTenderAmt] = useState("");
+  const [msisdn, setMsisdn] = useState("");
   const [msg, setMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [done, setDone] = useState<{ receiptNo: string; total: string; change: string; printed: boolean } | null>(null);
   const [recent, setRecent] = useState<Recent[]>([]);
@@ -80,11 +85,34 @@ export function App() {
     } catch { setMsg({ kind: "err", text: `${t(lang, "unknown")}: ${c}` }); }
   }
 
+  const captured = intents.filter((i) => i.status === "captured");
+  const capturedSum = captured.reduce((a, i) => a.plus(i.amount), new Decimal(0));
+  const remaining = Decimal.max(0, total.toDecimalPlaces(0, Decimal.ROUND_UP).minus(capturedSum));
+  const live = intents.some((i) => i.status === "initiated" || i.status === "pending");
+  useEffect(() => {
+    if (!live) return;
+    const h = setInterval(async () => {
+      for (const i of intents.filter((x) => x.status === "initiated" || x.status === "pending")) {
+        try { const v = await api(`/api/payment/${i.intentId}`); setIntents((cur) => cur.map((c) => (c.intentId === v.intentId ? v : c))); } catch { /* offline: keep waiting; it times out server-side */ }
+      }
+    }, 1500);
+    return () => clearInterval(h);
+  }, [live, intents]);
+  async function startTender() {
+    try {
+      const v = await api("/api/payment", { method: "POST", body: JSON.stringify({ method: tenderMethod, amount: tenderAmt || remaining.toString(), ...(tenderMethod !== "card" ? { msisdn } : {}) }) });
+      setIntents((cur) => [...cur, v]); setTenderMethod(null); setTenderAmt(""); setMsg(null);
+    } catch (e: any) { setMsg({ kind: "err", text: e.code === "PAYMENT_OFFLINE" ? t(lang, "PAYMENT_OFFLINE") : e.message }); }
+  }
+  async function cancelTender(id: string) {
+    try { const v = await api(`/api/payment/${id}/cancel`, { method: "POST", body: "{}" }); setIntents((cur) => cur.map((c) => (c.intentId === id ? v : c))); } catch (e: any) { setMsg({ kind: "err", text: e.message }); }
+  }
+
   async function pay(amount: string) {
     try {
-      const r = await api("/api/sale", { method: "POST", body: JSON.stringify({ lines: cart.map((l) => ({ barcode: l.code, quantity: l.qty })), tendered: amount }) });
+      const r = await api("/api/sale", { method: "POST", body: JSON.stringify({ lines: cart.map((l) => ({ barcode: l.code, quantity: l.qty })), tendered: amount || "0", intentIds: captured.map((i) => i.intentId) }) });
       setDone({ receiptNo: r.receiptNo, total: r.total, change: r.change, printed: r.printed });
-      setCart([]); setTendered("");
+      setCart([]); setTendered(""); setIntents([]);
       void refresh();
     } catch (e: any) {
       if (e.items) setMsg({ kind: "err", text: `${t(lang, e.code)}: ${e.items.map((i: any) => `${i.name} (${t(lang, "available")} ${Number(i.available)}, ${Number(i.requested)})`).join("; ")}` });
@@ -193,6 +221,31 @@ export function App() {
 
         <aside className="pay">
           <div className="total" data-testid="total">{t(lang, "total")} <b>{money(total)}</b> RWF</div>
+          <div className="tenders" data-testid="tenders">
+            {([["momo_mtn", "MTN MoMo"], ["momo_airtel", "Airtel Money"], ["card", "Card"]] as const).map(([m, label]) => (
+              <button key={m} disabled={cart.length === 0 || blocked || remaining.isZero() || !state?.online} onClick={() => { setTenderMethod(m); setTenderAmt(remaining.toString()); }} data-testid={`tender-${m}`}>{label}</button>
+            ))}
+          </div>
+          {!state?.online && <p className="hint" data-testid="cash-only">{t(lang, "PAYMENT_OFFLINE")}</p>}
+          {tenderMethod && (
+            <div className="tender-form" data-testid="tender-form">
+              <input value={tenderAmt} inputMode="numeric" onChange={(e) => setTenderAmt(e.target.value.replace(/\D/g, ""))} aria-label={t(lang, "amount")} data-testid="tender-amount" />
+              {tenderMethod !== "card" && <input value={msisdn} inputMode="numeric" placeholder="2507XXXXXXXX" onChange={(e) => setMsisdn(e.target.value.replace(/\D/g, ""))} aria-label={t(lang, "phone")} data-testid="tender-phone" />}
+              <button className="primary" onClick={() => void startTender()} data-testid="tender-send">{t(lang, "sendRequest")}</button>
+              <button onClick={() => setTenderMethod(null)}>{t(lang, "close")}</button>
+            </div>
+          )}
+          <ul className="intents" data-testid="intents">
+            {intents.map((i) => (
+              <li key={i.intentId} data-testid={`intent-${i.status}`}>
+                {i.method} {money(i.amount)} · <b>{t(lang, `pay_${i.status}`)}</b>{i.reference ? ` (${i.reference})` : ""}
+                {(i.status === "initiated" || i.status === "pending") && <button onClick={() => void cancelTender(i.intentId)} data-testid="intent-cancel">{t(lang, "cancel")}</button>}
+                {(i.status === "failed" || i.status === "cancelled") && <button onClick={() => setIntents((cur) => cur.filter((c) => c.intentId !== i.intentId))}>{t(lang, "dismiss")}</button>}
+                {i.status === "pending_reconcile" && <span className="banner err" role="alert">{t(lang, "pay_unknown_hint")}</span>}
+              </li>
+            ))}
+          </ul>
+          {captured.length > 0 && <div data-testid="remaining">{t(lang, "balanceDue")}: <b>{money(remaining)}</b> RWF</div>}
           <label>{t(lang, "tendered")}
             <input value={tendered} inputMode="numeric" onChange={(e) => setTendered(e.target.value.replace(/\D/g, ""))} data-testid="tendered" />
           </label>
@@ -200,7 +253,7 @@ export function App() {
             <button disabled={cart.length === 0} onClick={() => setTendered(total.toDecimalPlaces(0, Decimal.ROUND_UP).toString())}>{t(lang, "exact")}</button>
             {[1000, 5000, 10000, 20000].map((n) => <button key={n} onClick={() => setTendered(String(n))}>{money(String(n))}</button>)}
           </div>
-          <button className="primary" disabled={cart.length === 0 || blocked || !tendered || new Decimal(tendered || 0).lt(total.toDecimalPlaces(0, Decimal.ROUND_UP))} onClick={() => void pay(tendered)} data-testid="pay-cash">{t(lang, "payCash")}</button>
+          <button className="primary" disabled={cart.length === 0 || blocked || live || intents.some((i) => i.status === "pending_reconcile") || (remaining.gt(0) && (!tendered || new Decimal(tendered || 0).lt(remaining)))} onClick={() => void pay(tendered)} data-testid="pay-cash">{t(lang, "payCash")}</button>
           {done && (
             <div className="done" data-testid="done">
               <h3>{t(lang, "receipt")} {done.receiptNo}</h3>

@@ -16,6 +16,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
           <a style={{ color: "#fff" }} href="/sessions">Sessions</a>
           <a style={{ color: "#fff" }} href="/audit">Audit</a>
           <a style={{ color: "#fff" }} href="/fiscal">Fiscal</a>
+          <a style={{ color: "#fff" }} href="/payments">Payments</a>
           <a style={{ color: "#fff" }} href="/conflicts">Exceptions</a>
         </nav>
         <div style={{ padding: 20 }}>{children}</div>

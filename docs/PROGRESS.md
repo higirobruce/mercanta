@@ -1,6 +1,6 @@
 # Progress
 
-Last updated: 2026-12-13 (Slice 5 complete, awaiting approval)
+Last updated: 2026-12-14 (Slice 6 complete, awaiting approval)
 
 ## Done
 - Design set (draft) and ADRs 001-013; fiscal research from primary RRA documents.
@@ -12,9 +12,10 @@ Last updated: 2026-12-13 (Slice 5 complete, awaiting approval)
 - **Slice 3 (fiscal)**: `packages/fiscal` (`FiscalProvider`, `MockVsdc` with fault switches), append-only `fiscal_document`, server-side ordered fiscalization (NS before NR, retry on outage, permanent refusals become `FISCAL_REJECTED` exceptions), till pulls documents + provider RRA contact, fiscal window driven by that contact, receipts/reprints show provider data only when acknowledged, back office Fiscal page and fiscal block on sale detail, ADR 014.
 - **Slice 4 (people and shifts)**: `packages/auth` (scrypt PIN hashes, Ed25519-signed credential bundles, lockout), `cashier` table + admin create/PIN/revoke, signed per-till bundle endpoint, till offline login with persisted lockout and stale-bundle refusal, key pinning, till sessions (open float, cash in/out, close with counted cash), server-recomputed expected cash with variance posted to 5200, supervisor/manager PIN approval for refunds and cash-out, `REVOKED_CREDENTIAL` flagging, login/session/approval UI, back office Sessions page, OIDC JWT guard (tested with local tokens only). ADR 004 notes the deviations.
 - **Slice 5 (inventory)**: suppliers; goods receipt (idempotent, all-or-nothing) with Dr Inventory / Cr GRNI posting and weighted-average cost; batch/lot + expiry for flagged products with FEFO consumption on sales and batch-faithful refunds; expiry report; stocktake with variance movements and net posting; wastage / internal-use adjustment types; product create/update/barcodes with price changes flowing through the catalogue delta; append-only audit log for privileged actions; valuation report that equals ledger account 1300; back office Products (price edit), Inventory and Audit pages.
+- **Slice 6 (payments)**: `packages/payments` (`PaymentProvider` + simulators), `payment_intent`/`payment_event` with a DB-enforced state machine, till and admin endpoints, timeout -> `pending_reconcile` (never paid), admin reconcile, split-tender sales (cash + MoMo/Airtel/card) posting to clearing accounts 1020/1030, `PAYMENT_UNVERIFIED`/`PAYMENT_REUSED` handling, fiscal payment code mapping (unverified), till UI (en/rw/fr) with pending/cancel/not-confirmed states, per-tender receipt lines, back office Payments page. See ADR 015.
 
 ## Test status (all green at last run)
-- domain 21, auth 4, fiscal 4, hardware 3, API integration 48, till agent 23 (+ kill -9 crash test), Playwright E2E 2 (adds goods receipt, valuation match, price edit in the UI, audit).
+- domain 23, auth 4, fiscal 4, hardware 3, payments 4, API integration 64, till agent 25 (+ kill -9 crash test), Playwright E2E 2 (adds goods receipt, valuation match, price edit, MoMo sale and a cancelled hanging payment through the UI).
 - Mandatory tests: (a) two tills last unit: **done** (online race, offline, offline with enough stock, OVERSOLD reconciliation). (b) duplicate sync: done. (c) double-entry balance after every implemented posting type (opening, sale, refund, adjustment, reconciliation) plus DB constraint rejections: **done for implemented types**; purchase/GRN/payment/production postings come with their slices. (d) backflush with modifiers: Slice 7. (e) backup/restore drill: Slice 8.
 
 ## Not built / placeholders (important)
@@ -28,5 +29,8 @@ Last updated: 2026-12-13 (Slice 5 complete, awaiting approval)
 ## Open items from earlier
 RRA: read remaining VSDC sections and the checkpoints Excel; confirm vendor-level certification and test environment access. Law No. 058/2021 legal review. BI licence check (deferred).
 
-## Next (proposed Slice 6)
-Purchasing and payables (PO state machine, receipt against PO with tolerance, supplier invoice clearing GRNI into AP, AP payment), or payments (mobile-money/card simulators, split tenders) per the slice plan. I recommend payments first because the till cannot take anything but cash yet; tell me if you prefer purchasing. Awaiting your approval of Slice 5.
+## Slice 6 gaps
+Simulators only (no real gateway); clearing accounts never settled to bank; refunds cash-only; RRA payment codes unverified; offline non-cash refused by design (ADR 015); changing the cart after a captured tender is not handled (the server rejects a total mismatch).
+
+## Next (proposed Slice 7)
+Purchasing and payables (PO state machine, receipt against PO, supplier invoice clearing GRNI into AP, AP payment), then Module 13 production/backflush with modifiers (mandatory test d), then backup/restore drill (test e).
